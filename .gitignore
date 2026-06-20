@@ -3,6 +3,7 @@
 /results/
 /tmp_check/
 /sql/vector--?.?.?.sql
+/.idea
 regression.*
 *.o
 *.so
