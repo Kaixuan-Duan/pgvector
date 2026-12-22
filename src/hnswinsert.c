@@ -62,7 +62,7 @@ GetInsertPageColumn(Relation index, int col)
     }
 
     /* 新布局：多图 */
-    if (metap->version == HNSW_VERSION_MULTI)
+    if (HnswIsMultiVersion(metap->version))
     {
         HnswMetaPageMulti meta2 = HnswPageGetMetaMulti(page);
 

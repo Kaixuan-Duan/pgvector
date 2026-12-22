@@ -33,6 +33,8 @@ int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
 double		hnsw_scan_mem_multiplier;
 int			hnsw_lock_tranche_id;
+bool		hydex_vacuum_use_head_page;
+bool		hydex_lex_reuse_fetch;
 static relopt_kind hydex_relopt_kind;
 
 /*
@@ -105,6 +107,16 @@ HydexInit(void)
 	DefineCustomRealVariable("hydex.scan_mem_multiplier", "Sets the multiple of work_mem to use for iterative scans",
 							 NULL, &hnsw_scan_mem_multiplier,
 							 1, 1, 1000, PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("hydex.vacuum_use_head_page",
+							 "Start multi-column VACUUM from each graph's recorded head page",
+							 NULL, &hydex_vacuum_use_head_page,
+							 true, PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("hydex.lex_reuse_fetch",
+							 "Reuse heap fetch context and tuple slot across a multi-column lexicographic scan",
+							 NULL, &hydex_lex_reuse_fetch,
+							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hydex");
 }
@@ -266,17 +278,11 @@ hnswcostestimatemulti(PlannerInfo *root, IndexPath *path, double loop_count,
     genericcostestimate(root, path, loop_count, &costs);
 
     /*
-     * Choose which index column is used for ORDER BY.
-     * indexorderbycols is a List of column numbers (1-based index column numbers).
+     * Choose which index column is used for the primary ORDER BY.
+     * In PostgreSQL, IndexPath.indexorderbycols stores 0-based index column numbers.
      */
     if (path->indexorderbycols != NIL)
-    {
-        int colno = linitial_int(path->indexorderbycols); /* 1-based */
-        if (colno > 0)
-            col = colno - 1; /* to 0-based */
-        else
-            col = 0;
-    }
+        col = linitial_int(path->indexorderbycols);
 
     index = index_open(path->indexinfo->indexoid, NoLock);
 
@@ -331,6 +337,11 @@ hnswcostestimatemulti(PlannerInfo *root, IndexPath *path, double loop_count,
     *indexSelectivity = costs.indexSelectivity;
     *indexCorrelation = costs.indexCorrelation;
     *indexPages = costs.numIndexPages;
+
+    ereport(DEBUG1,
+            (errmsg("hydex costestimate: col=%d m=%d ef_search=%d tuples=%.0f ratio=%.6f startup=%.4f total=%.4f",
+                    col, m, hnsw_ef_search, path->indexinfo->tuples, ratio,
+                    costs.indexStartupCost, costs.indexTotalCost)));
 }
 
 static void

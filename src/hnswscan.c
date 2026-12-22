@@ -1,5 +1,7 @@
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/relscan.h"
 #include "hnsw.h"
 #include "pgstat.h"
@@ -56,20 +58,22 @@ static List *
 GetScanItemsColumn(IndexScanDesc scan, Datum value, int col)
 {
 	HnswScanOpaqueMulti soMulti = (HnswScanOpaqueMulti) scan->opaque;
-	Relation index = scan->indexRelation;
+	Relation	index = scan->indexRelation;
+	HnswScanOpaque so;
+	HnswSupport *support;
+	List	   *ep;
+	List	   *w;
+	int			m;
+	HnswElement entryPoint;
+	char	   *base = NULL;
+	HnswQuery  *q;
 
 	if (col < 0 || col >= soMulti->nkeys)
 		elog(ERROR, "hnsw scan col out of range: col=%d nkeys=%d", col, soMulti->nkeys);
 
-	HnswScanOpaque so = &soMulti->cols[col];          /* 当前列自己的 opaque */
-	HnswSupport *support = &so->support;
-
-	List *ep;
-	List *w;
-	int m;
-	HnswElement entryPoint;
-	char *base = NULL;
-	HnswQuery *q = &so->q;
+	so = &soMulti->cols[col];          /* 当前列自己的 opaque */
+	support = &so->support;
+	q = &so->q;
 
 	/*
 	 * 关键差异：按列读取 m / entryPoint
@@ -144,16 +148,16 @@ static List *
 ResumeScanItemsColumn(IndexScanDesc scan, int col)
 {
 	HnswScanOpaqueMulti soMulti = (HnswScanOpaqueMulti) scan->opaque;
-	Relation index = scan->indexRelation;
+	Relation	index = scan->indexRelation;
+	HnswScanOpaque so;
+	List	   *ep = NIL;
+	char	   *base = NULL;
+	int			batch_size = hnsw_ef_search;
 
 	if (col < 0 || col >= soMulti->nkeys)
 		elog(ERROR, "hnsw scan col out of range: col=%d nkeys=%d", col, soMulti->nkeys);
 
-	HnswScanOpaque so = &soMulti->cols[col];          /* 当前列自己的 opaque */
-
-	List *ep = NIL;
-	char *base = NULL;
-	int batch_size = hnsw_ef_search;
+	so = &soMulti->cols[col];          /* 当前列自己的 opaque */
 
 	if (so->discarded == NULL || pairingheap_is_empty(so->discarded))
 		return NIL;
@@ -277,6 +281,8 @@ hnswbeginscanmulti(Relation index, int nkeys, int norderbys)
 
 	soMulti = (HnswScanOpaqueMulti) palloc0(sizeof(HnswScanOpaqueDataMulti));
 	soMulti->nkeys = nkeys_index;
+	soMulti->scanCtx = CurrentMemoryContext;
+	soMulti->drive_col = -1;
 
 	/*
 	 * beginscan 阶段还无法确定 ORDER BY 使用哪一列：
@@ -324,11 +330,11 @@ hnswbeginscan_dispatch(Relation index, int nkeys, int norderbys)
 	int nkeys_index = IndexRelationGetNumberOfKeyAttributes(index);
 
 	if (nkeys_index <= 1) {
-		elog(LOG, "hnswbeginscan");
+		elog(DEBUG1, "hnswbeginscan");
 		return hnswbeginscan(index, nkeys, norderbys);
 	}
 	else {
-		elog(LOG, "hnswbeginscanmulti");
+		elog(DEBUG1, "hnswbeginscanmulti");
 		return hnswbeginscanmulti(index, nkeys, norderbys);
 	}
 
@@ -359,6 +365,67 @@ hnswrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int no
 		memmove(scan->orderByData, orderbys, scan->numberOfOrderBys * sizeof(ScanKeyData));
 }
 
+static void
+HnswReleaseLexFetch(HnswScanOpaqueMulti soMulti)
+{
+	if (soMulti->lex_slot != NULL)
+	{
+		ExecDropSingleTupleTableSlot(soMulti->lex_slot);
+		soMulti->lex_slot = NULL;
+	}
+	if (soMulti->lex_fetch != NULL)
+	{
+		table_index_fetch_end(soMulti->lex_fetch);
+		soMulti->lex_fetch = NULL;
+	}
+}
+
+static void
+HnswResetLexState(HnswScanOpaqueMulti soMulti)
+{
+	if (soMulti->norderbys > 1 &&
+		(soMulti->lex_fetch_calls > 0 || soMulti->lex_tie_groups > 0))
+	{
+		ereport(DEBUG1,
+				(errmsg("hydex lex scan stats: drive_col=%d reuse=%d fetch_inits=" INT64_FORMAT
+						" fetch_calls=" INT64_FORMAT " dist_evals=" INT64_FORMAT
+						" tie_groups=" INT64_FORMAT " cross_batch_groups=" INT64_FORMAT,
+						soMulti->drive_col,
+						hydex_lex_reuse_fetch ? 1 : 0,
+						soMulti->lex_fetch_inits,
+						soMulti->lex_fetch_calls,
+						soMulti->lex_dist_evals,
+						soMulti->lex_tie_groups,
+						soMulti->lex_cross_batch_groups)));
+	}
+
+	HnswReleaseLexFetch(soMulti);
+
+	if (soMulti->tieheap != NULL)
+	{
+		pairingheap_free(soMulti->tieheap);
+		soMulti->tieheap = NULL;
+	}
+
+	if (soMulti->orderby_cols != NULL)
+	{
+		pfree(soMulti->orderby_cols);
+		soMulti->orderby_cols = NULL;
+	}
+
+	soMulti->orderby_inited = false;
+	soMulti->norderbys = 0;
+	soMulti->drive_col = -1;
+	soMulti->current_d1 = 0;
+	soMulti->next_sc = NULL;
+	soMulti->drive_batch_id = 0;
+	soMulti->lex_fetch_inits = 0;
+	soMulti->lex_fetch_calls = 0;
+	soMulti->lex_dist_evals = 0;
+	soMulti->lex_tie_groups = 0;
+	soMulti->lex_cross_batch_groups = 0;
+}
+
 void
 hnswrescanmulti(IndexScanDesc scan, ScanKey keys, int nkeys,
 				ScanKey orderbys, int norderbys)
@@ -378,12 +445,7 @@ hnswrescanmulti(IndexScanDesc scan, ScanKey keys, int nkeys,
 
 	soMulti->col = col;
 
-	soMulti->orderby_inited = false;
-	soMulti->norderbys = 0;
-	soMulti->orderby_cols = NULL;
-	soMulti->drive_col = -1;
-	if (soMulti->tieheap)
-		pairingheap_reset(soMulti->tieheap);  /* 或 pfree+recreate */
+	HnswResetLexState(soMulti);
 
 
 	/* 重置每一列的运行态状态（最安全，避免上一次 scan 的状态残留） */
@@ -620,10 +682,12 @@ HnswGetOrderByCols(IndexScanDesc scan, int **out_cols, int *out_ncols)
 	for (int i = 0; i < norder; i++)
 	{
 		int attno = scan->orderByData[i].sk_attno; /* 1-based index key attno */
+		int col;
+
 		if (attno <= 0 || attno > nkeys)
 			elog(ERROR, "invalid hnsw orderby attno=%d (nkeys=%d)", attno, nkeys);
 
-		int col = attno - 1;
+		col = attno - 1;
 		if (seen[col])
 			elog(ERROR, "invalid hnsw orderby: duplicate attno=%d", attno);
 
@@ -646,11 +710,23 @@ HnswTieCmp(const pairingheap_node *a, const pairingheap_node *b, void *arg)
 
 	for (int i = 0; i < soMulti->norderbys; i++)
 	{
-		if (ca->dists[i] < cb->dists[i]) return 1;
-		if (ca->dists[i] > cb->dists[i]) return -1;
+		bool		na = isnan(ca->dists[i]);
+		bool		nb = isnan(cb->dists[i]);
+
+		if (na || nb)
+		{
+			if (na && nb)
+				continue;
+			return na ? -1 : 1;
+		}
+		if (ca->dists[i] < cb->dists[i])
+			return 1;
+		if (ca->dists[i] > cb->dists[i])
+			return -1;
 	}
 
-	return ItemPointerCompare((ItemPointer) &ca->tid, (ItemPointer) &cb->tid);
+	/* Deterministic ascending TID tie-break for pairingheap (max-heap). */
+	return -ItemPointerCompare((ItemPointer) &ca->tid, (ItemPointer) &cb->tid);
 }
 
 static inline float8
@@ -685,6 +761,7 @@ ComputeOtherDistancesFromHeap(IndexScanDesc scan,
     bool                call_again = false;
     bool                all_dead = false;
     bool                got = false;
+    bool                reuse = hydex_lex_reuse_fetch;
 
     if (scan == NULL || soMulti == NULL || tid_in == NULL || out_dists == NULL)
         elog(ERROR, "ComputeOtherDistancesFromHeap: invalid arguments");
@@ -699,25 +776,38 @@ ComputeOtherDistancesFromHeap(IndexScanDesc scan,
     out_dists[0] = d1;
 
     heapRel = scan->heapRelation;
+    soMulti->lex_fetch_calls++;
 
-    /*
-     * Create a fetch context and a slot.
-     * NOTE: This is correct but not the most efficient (creates per call).
-     *       You can later cache fetch+slot in soMulti if you want.
-     */
-    fetch = table_index_fetch_begin(heapRel);
-    slot  = table_slot_create(heapRel, NULL);
+    if (reuse)
+    {
+        if (soMulti->lex_fetch == NULL)
+        {
+            MemoryContext prevCtx = MemoryContextSwitchTo(soMulti->scanCtx);
+
+            soMulti->lex_fetch = table_index_fetch_begin(heapRel);
+            soMulti->lex_slot  = table_slot_create(heapRel, NULL);
+            MemoryContextSwitchTo(prevCtx);
+            soMulti->lex_fetch_inits++;
+        }
+        fetch = soMulti->lex_fetch;
+        slot  = soMulti->lex_slot;
+    }
+    else
+    {
+        MemoryContext prevCtx = MemoryContextSwitchTo(soMulti->scanCtx);
+
+        fetch = table_index_fetch_begin(heapRel);
+        slot  = table_slot_create(heapRel, NULL);
+        MemoryContextSwitchTo(prevCtx);
+        soMulti->lex_fetch_inits++;
+    }
 
     /*
      * table_index_fetch_tuple() may modify *tid when following HOT chains.
-     * So we pass a local copy.
+     * Always pass a local copy so the index element TID remains intact.
      */
     tid = *tid_in;
 
-    /*
-     * For MVCC snapshots, call_again should remain false after first successful fetch,
-     * but we keep the loop for completeness / safety.
-     */
     do
     {
         ExecClearTuple(slot);
@@ -749,27 +839,27 @@ ComputeOtherDistancesFromHeap(IndexScanDesc scan,
                 elog(ERROR, "hnsw multi-orderby: col out of range: col=%d nkeys=%d",
                      col, soMulti->nkeys);
 
-            /*
-             * Map index key column -> heap attribute number.
-             * For plain column indexes this is >0.
-             * If <=0, it usually means expression index / invalid mapping here.
-             */
             heap_attno = scan->indexRelation->rd_index->indkey.values[col];
             if (heap_attno <= 0)
                 elog(ERROR,
                      "hnsw multi-orderby: only supports simple column keys (index col=%d -> heap_attno=%d)",
                      col, heap_attno);
 
-            heapval = slot_getattr(slot, heap_attno, &isnull);
-
-            if (isnull)
+            sk = &scan->orderByData[i];
+            if (sk->sk_flags & SK_ISNULL)
             {
-                /* Put NULLs at the end for distance ordering */
                 out_dists[i] = get_float8_infinity();
                 continue;
             }
 
-            sk = &scan->orderByData[i];
+            heapval = slot_getattr(slot, heap_attno, &isnull);
+
+            if (isnull)
+            {
+                /* Put NULLs at the end for ascending distance ordering */
+                out_dists[i] = get_float8_infinity();
+                continue;
+            }
 
             dd = FunctionCall2Coll(&sk->sk_func,
                                    sk->sk_collation,
@@ -777,19 +867,97 @@ ComputeOtherDistancesFromHeap(IndexScanDesc scan,
                                    sk->sk_argument);
 
             out_dists[i] = HnswDistanceDatumToFloat8(dd, sk->sk_func.fn_oid);
+            soMulti->lex_dist_evals++;
         }
-
-        /*
-         * For MVCC snapshot, we should stop here (call_again should be false),
-         * but if call_again is true for some reason, we would recompute using the
-         * next HOT version. In practice, MVCC => call_again becomes false. :contentReference[oaicite:1]{index=1}
-         */
     } while (call_again);
 
-    ExecDropSingleTupleTableSlot(slot);
-    table_index_fetch_end(fetch);
+    ExecClearTuple(slot);
+
+    if (!reuse)
+    {
+        ExecDropSingleTupleTableSlot(slot);
+        table_index_fetch_end(fetch);
+    }
 
     return got;
+}
+
+/*
+ * Pull the next valid candidate from the driving column stream, transparently
+ * refilling across iterative-scan batch boundaries under the scan budget.
+ * Must be called with CurrentMemoryContext == so->tmpCtx.
+ */
+static HnswSearchCandidate *
+HnswNextDriveCandidate(IndexScanDesc scan, HnswScanOpaqueMulti soMulti, HnswScanOpaque so)
+{
+    for (;;)
+    {
+        HnswSearchCandidate *sc;
+        HnswElement element;
+        char       *base = NULL;
+
+        if (list_length(so->w) == 0)
+        {
+            if (hnsw_iterative_scan == HNSW_ITERATIVE_SCAN_OFF)
+                return NULL;
+
+            if (so->discarded == NULL)
+                return NULL;
+
+            if (so->tuples >= hnsw_max_scan_tuples ||
+                MemoryContextMemAllocated(so->tmpCtx, false) > so->maxMemory)
+            {
+                if (pairingheap_is_empty(so->discarded))
+                    return NULL;
+
+                so->w = lappend(so->w,
+                                HnswGetSearchCandidate(w_node,
+                                                       pairingheap_remove_first(so->discarded)));
+                soMulti->drive_batch_id++;
+            }
+            else
+            {
+                LockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
+                so->w = ResumeScanItemsColumn(scan, soMulti->drive_col);
+                UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
+
+                if (list_length(so->w) == 0)
+                    return NULL;
+
+                soMulti->drive_batch_id++;
+            }
+        }
+
+        sc = llast(so->w);
+        so->w = list_delete_last(so->w);
+        element = HnswPtrAccess(base, sc->element);
+
+        if (element->heaptidsLength == 0)
+        {
+            if (hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF)
+            {
+                pfree(element);
+                pfree(sc);
+            }
+            continue;
+        }
+
+        if (hnsw_iterative_scan == HNSW_ITERATIVE_SCAN_STRICT)
+        {
+            if (sc->distance < so->previousDistance)
+            {
+                if (hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF)
+                {
+                    pfree(element);
+                    pfree(sc);
+                }
+                continue;
+            }
+            so->previousDistance = sc->distance;
+        }
+
+        return sc;
+    }
 }
 
 static bool
@@ -804,25 +972,34 @@ hnswgettuplemulti_lex(IndexScanDesc scan, ScanDirection dir)
     if (!IsMVCCSnapshot(scan->xs_snapshot))
         elog(ERROR, "non-MVCC snapshots are not supported with hnsw");
 
-    /* one-time init for this scan */
+    /* One-time scan-level init in scanCtx */
     if (!soMulti->orderby_inited)
     {
+        MemoryContext prevCtx = MemoryContextSwitchTo(soMulti->scanCtx);
+
         HnswGetOrderByCols(scan, &soMulti->orderby_cols, &soMulti->norderbys);
         soMulti->drive_col = soMulti->orderby_cols[0];
         soMulti->tieheap = pairingheap_allocate(HnswTieCmp, soMulti);
         soMulti->orderby_inited = true;
+
+        MemoryContextSwitchTo(prevCtx);
     }
 
     so = &soMulti->cols[soMulti->drive_col];
     oldCtx = MemoryContextSwitchTo(so->tmpCtx);
 
-    /* first-time init: reuse your existing pattern */
+    /* First-time graph search on the driving column */
     if (so->first)
     {
         Datum value;
         void *savedOpaque = scan->opaque;
 
         pgstat_count_index_scan(scan->indexRelation);
+
+        ereport(DEBUG1,
+                (errmsg("hydex scan: mode=lex drive_col=%d norderbys=%d iterative=%d reuse_fetch=%d",
+                        soMulti->drive_col, soMulti->norderbys,
+                        hnsw_iterative_scan, hydex_lex_reuse_fetch ? 1 : 0)));
 
         PG_TRY();
         {
@@ -842,103 +1019,67 @@ hnswgettuplemulti_lex(IndexScanDesc scan, ScanDirection dir)
         UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
 
         so->first = false;
+        soMulti->drive_batch_id = 0;
+        soMulti->next_sc = HnswNextDriveCandidate(scan, soMulti, so);
     }
 
     for (;;)
     {
-        /* 1) tieheap non-empty => pop next tid (already ordered by d2.. within same d1) */
+        float8      d1;
+        int64       start_batch;
+        bool        crossed_batch = false;
+
+        /* 1) Emit next ordered TID from the already-closed tie group */
         if (!pairingheap_is_empty(soMulti->tieheap))
         {
             HnswTieCandidate *tc =
                 (HnswTieCandidate *) pairingheap_remove_first(soMulti->tieheap);
+            ItemPointerData tid = tc->tid;
 
-            MemoryContextSwitchTo(oldCtx);
-            scan->xs_heaptid = tc->tid;
-            scan->xs_recheck = false;
-            scan->xs_recheckorderby = false;
-
-            /* optional: free per-tuple candidate to reduce memory */
             pfree(tc->dists);
             pfree(tc);
 
+            MemoryContextSwitchTo(oldCtx);
+            scan->xs_heaptid = tid;
+            scan->xs_recheck = false;
+            scan->xs_recheckorderby = false;
             return true;
         }
 
-        /* 2) need to refill tieheap with the next "d1 group" */
-        if (list_length(so->w) == 0)
-        {
-            /* reuse your iterative/resume logic */
-            if (hnsw_iterative_scan == HNSW_ITERATIVE_SCAN_OFF)
-                break;
+        /* 2) If lookahead stream is exhausted, scan is finished */
+        if (soMulti->next_sc == NULL)
+            break;
 
-            if (so->discarded == NULL)
-                break;
-
-            if (so->tuples >= hnsw_max_scan_tuples ||
-                MemoryContextMemAllocated(so->tmpCtx, false) > so->maxMemory)
-            {
-                if (pairingheap_is_empty(so->discarded))
-                    break;
-
-                so->w = lappend(so->w,
-                                HnswGetSearchCandidate(w_node,
-                                                      pairingheap_remove_first(so->discarded)));
-            }
-            else
-            {
-                LockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
-                so->w = ResumeScanItemsColumn(scan, soMulti->drive_col);
-                UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
-            }
-
-            if (list_length(so->w) == 0)
-                break;
-        }
+        /* 3) Open next tie group G(a) anchored at d1 = d1(x_next) */
+        d1 = (float8) soMulti->next_sc->distance;
+        start_batch = soMulti->drive_batch_id;
+        soMulti->current_d1 = d1;
+        soMulti->lex_tie_groups++;
 
         /*
-         * 3) take current best sc => defines this group's d1
-         *    IMPORTANT: we only tie-break within exact same d1
+         * 4) Absorb all candidates with primary distance == d1, advancing across
+         *    iterative-scan batches until d1(x_next) != d1 or stream ends.
+         *    The first candidate with different d1 remains in soMulti->next_sc.
          */
-        HnswSearchCandidate *sc0 = llast(so->w);
-        float8 d1 = (float8) sc0->distance;
-
-        if (hnsw_iterative_scan == HNSW_ITERATIVE_SCAN_STRICT)
+        while (soMulti->next_sc != NULL && (float8) soMulti->next_sc->distance == d1)
         {
-            if (d1 < so->previousDistance)
-            {
-                so->w = list_delete_last(so->w);
-                continue;
-            }
-            so->previousDistance = d1;
-        }
-
-        soMulti->current_d1 = d1;
-
-        /* 4) absorb all trailing sc with distance == d1; push all their tids into tieheap */
-        while (list_length(so->w) > 0)
-        {
-            HnswSearchCandidate *sc = llast(so->w);
-            if ((float8) sc->distance != d1)
-                break;
-
-            char *base = NULL;
+            HnswSearchCandidate *sc = soMulti->next_sc;
+            char       *base = NULL;
             HnswElement element = HnswPtrAccess(base, sc->element);
 
-            so->w = list_delete_last(so->w);
+            if (soMulti->drive_batch_id != start_batch)
+                crossed_batch = true;
 
-            /* For each heaptid in this element, compute d2.. and add to tieheap */
+            soMulti->next_sc = NULL;
+
             for (int j = 0; j < element->heaptidsLength; j++)
             {
                 ItemPointer tid = &element->heaptids[j];
-
                 HnswTieCandidate *tc = palloc0(sizeof(*tc));
+
                 tc->tid = *tid;
                 tc->dists = palloc(sizeof(float8) * soMulti->norderbys);
 
-                /*
-                 * d1 from index candidate; d2.. must be computed (heap or other mapping).
-                 * If compute fails (invisible/dead), skip.
-                 */
                 if (!ComputeOtherDistancesFromHeap(scan, soMulti, tid, d1, tc->dists))
                 {
                     pfree(tc->dists);
@@ -954,9 +1095,12 @@ hnswgettuplemulti_lex(IndexScanDesc scan, ScanDirection dir)
                 pfree(element);
                 pfree(sc);
             }
+
+            soMulti->next_sc = HnswNextDriveCandidate(scan, soMulti, so);
         }
 
-        /* loop continues; tieheap now has candidates for this d1 group */
+        if (crossed_batch)
+            soMulti->lex_cross_batch_groups++;
     }
 
     MemoryContextSwitchTo(oldCtx);
@@ -1001,6 +1145,10 @@ hnswgettuplemulti_single(IndexScanDesc scan, ScanDirection dir)
 
         /* Count index scan for stats */
         pgstat_count_index_scan(scan->indexRelation);
+
+        ereport(DEBUG1,
+                (errmsg("hydex scan: mode=single col=%d iterative=%d",
+                        col, hnsw_iterative_scan)));
 
         /*
          * 关键修复：GetScanValue 仍然是“单列假设”，
@@ -1173,6 +1321,8 @@ hnswendscanmulti(IndexScanDesc scan)
 
 	if (soMulti == NULL)
 		return;
+
+	HnswResetLexState(soMulti);
 
 	if (soMulti->cols != NULL)
 	{

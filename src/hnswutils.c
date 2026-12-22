@@ -475,9 +475,10 @@ HnswGetMetaPageInfoMulti(Relation index, int col, int *m, HnswElement *entryPoin
 	}
 
 	/* 新布局 */
-	if (metap->version == HNSW_VERSION_MULTI)
+	if (HnswIsMultiVersion(metap->version))
 	{
 		HnswMetaPageMulti meta2 = HnswPageGetMetaMulti(page);
+		HnswMetaPageData *g;
 
 		if (unlikely(meta2->magicNumber != HNSW_MAGIC_NUMBER))
 			elog(ERROR, "hnsw index is not valid (multi metapage)");
@@ -489,7 +490,7 @@ HnswGetMetaPageInfoMulti(Relation index, int col, int *m, HnswElement *entryPoin
 			elog(ERROR, "hnsw multi metapage col out of range: col=%d numGraphs=%u",
 				 col, meta2->numGraphs);
 
-		HnswMetaPageData *g = &meta2->graphs[col];
+		g = &meta2->graphs[col];
 
 		if (m != NULL)
 			*m = g->m;
@@ -546,92 +547,59 @@ HnswGetEntryPointColumn(Relation index, int col)
 BlockNumber
 HnswGetHeadBlockColumn(Relation index, int col)
 {
-    Buffer buf;
-    Page page;
-    HnswMetaPage metap;
-    BlockNumber head;
+	Buffer		buf;
+	Page		page;
+	HnswMetaPageMulti meta;
+	BlockNumber head;
 
-    buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
-    LockBuffer(buf, BUFFER_LOCK_SHARE);
-    page = BufferGetPage(buf);
+	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	meta = HnswPageGetMetaMulti(page);
 
-    metap = HnswPageGetMeta(page);
+	if (unlikely(meta->magicNumber != HNSW_MAGIC_NUMBER))
+	{
+		UnlockReleaseBuffer(buf);
+		elog(ERROR, "invalid Hydex metapage");
+	}
 
-    if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER))
-    {
-        LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-        ReleaseBuffer(buf);
-        elog(ERROR, "hnsw index is not valid");
-    }
+	if (meta->version == HNSW_VERSION)
+	{
+		UnlockReleaseBuffer(buf);
+		if (col != 0)
+			elog(ERROR, "hnsw index metapage is single-column, but requested col=%d", col);
+		return HNSW_HEAD_BLKNO;
+	}
 
-    /* 旧布局：只有一张图，起点就是固定的 HNSW_HEAD_BLKNO */
-    if (metap->version == HNSW_VERSION)
-    {
-        if (col != 0)
-        {
-            LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-            ReleaseBuffer(buf);
-            elog(ERROR, "hnsw index metapage is single-column, but requested col=%d", col);
-        }
+	if (meta->version == HNSW_VERSION_MULTI_LEGACY)
+	{
+		UnlockReleaseBuffer(buf);
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("Hydex index \"%s\" uses an old dual-column format",
+						RelationGetRelationName(index)),
+				 errhint("Run REINDEX INDEX on this index before VACUUM.")));
+	}
 
-        head = HNSW_HEAD_BLKNO;
+	if (meta->version != HNSW_VERSION_MULTI ||
+		((PageHeader) page)->pd_lower < (char *) (meta + 1) - (char *) page ||
+		meta->numGraphs != 2 || col < 0 || col >= meta->numGraphs)
+	{
+		UnlockReleaseBuffer(buf);
+		elog(ERROR, "invalid Hydex metapage for column %d", col);
+	}
 
-        LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-        ReleaseBuffer(buf);
-        return head;
-    }
+	if (hydex_vacuum_use_head_page)
+		head = meta->headPages[col];
+	else
+		head = meta->graphs[col].insertPage;
 
-    /* 新布局：从 multi metapage 里取该列的 insertPage 作为遍历起点 */
-    if (metap->version == HNSW_VERSION_MULTI)
-    {
-        HnswMetaPageMulti meta2 = HnswPageGetMetaMulti(page);
+	UnlockReleaseBuffer(buf);
 
-        if (unlikely(meta2->magicNumber != HNSW_MAGIC_NUMBER))
-        {
-            LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-            ReleaseBuffer(buf);
-            elog(ERROR, "hnsw index is not valid (multi metapage)");
-        }
+	if (!BlockNumberIsValid(head) || head == HNSW_METAPAGE_BLKNO)
+		elog(ERROR, "missing Hydex graph head for column %d", col);
 
-        if (meta2->numGraphs != 2 && meta2->numGraphs != 1)
-        {
-            LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-            ReleaseBuffer(buf);
-            elog(ERROR, "hnsw multi metapage has invalid numGraphs=%hu", meta2->numGraphs);
-        }
-
-        if (col < 0 || col >= meta2->numGraphs)
-        {
-            LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-            ReleaseBuffer(buf);
-            elog(ERROR, "hnsw multi metapage col out of range: col=%d numGraphs=%u",
-                 col, meta2->numGraphs);
-        }
-
-        head = meta2->graphs[col].insertPage;
-
-        /* 你要求补的校验 */
-        if (!BlockNumberIsValid(head))
-        {
-            LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-            ReleaseBuffer(buf);
-            elog(ERROR, "hnsw multi metapage has invalid head/insertPage for col=%d", col);
-        }
-
-        LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-        ReleaseBuffer(buf);
-        return head;
-    }
-
-    /* 未知版本 */
-    {
-        uint32 ver = metap->version;
-        LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-        ReleaseBuffer(buf);
-        elog(ERROR, "hnsw metapage has unknown version: %u", ver);
-    }
-
-    return InvalidBlockNumber; /* unreachable */
+	return head;
 }
 
 
@@ -690,9 +658,10 @@ HnswUpdateMetaPageInfoColumn(Page page, int col,
 
 
 	    /* 新布局：多图 */
-    if (head->version == HNSW_VERSION_MULTI)
+    if (HnswIsMultiVersion(head->version))
     {
         HnswMetaPageMulti meta = HnswPageGetMetaMulti(page);
+        HnswMetaPageData *g;
 
         if (meta->numGraphs != 2 && meta->numGraphs != 1)
             elog(ERROR, "hnsw multi metapage has invalid numGraphs=%hu", meta->numGraphs);
@@ -701,7 +670,7 @@ HnswUpdateMetaPageInfoColumn(Page page, int col,
             elog(ERROR, "hnsw multi metapage col out of range: col=%d numGraphs=%u",
                  col, meta->numGraphs);
 
-        HnswMetaPageData *g = &meta->graphs[col];
+        g = &meta->graphs[col];
 
         /* === 完全复刻原版 HnswUpdateMetaPageInfo 语义 === */
         if (updateEntry)
@@ -763,6 +732,39 @@ HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, Bloc
 }
 
 
+/*
+ * Initialize a column's immutable graph head page and mutable build state.
+ */
+void
+HnswInitMetaPageColumn(Relation index, int col, HnswElement entryPoint,
+					   BlockNumber headPage, BlockNumber insertPage, ForkNumber forkNum)
+{
+	Buffer		buf;
+	Page		page;
+	HnswMetaPageMulti meta;
+
+	buf = ReadBufferExtended(index, forkNum, HNSW_METAPAGE_BLKNO, RBM_NORMAL, NULL);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buf);
+	meta = HnswPageGetMetaMulti(page);
+
+	if (meta->magicNumber != HNSW_MAGIC_NUMBER ||
+		meta->version != HNSW_VERSION_MULTI ||
+		meta->numGraphs != 2 || col < 0 || col >= meta->numGraphs ||
+		BlockNumberIsValid(meta->headPages[col]) ||
+		!BlockNumberIsValid(headPage) || headPage == HNSW_METAPAGE_BLKNO)
+	{
+		UnlockReleaseBuffer(buf);
+		elog(ERROR, "could not initialize Hydex graph head for column %d", col);
+	}
+
+	meta->headPages[col] = headPage;
+	HnswUpdateMetaPageInfoColumn(page, col, HNSW_UPDATE_ENTRY_ALWAYS, entryPoint, insertPage);
+	MarkBufferDirty(buf);
+	UnlockReleaseBuffer(buf);
+}
+
+
 void
 HnswUpdateMetaPageMulti(Relation index, int col,
                         int updateEntry,
@@ -774,6 +776,7 @@ HnswUpdateMetaPageMulti(Relation index, int col,
     Buffer          buf;
     Page            page;
     GenericXLogState *state;
+    HnswMetaPageData *head;
 
     buf = ReadBufferExtended(index, forkNum, HNSW_METAPAGE_BLKNO, RBM_NORMAL, NULL);
     LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
@@ -790,7 +793,7 @@ HnswUpdateMetaPageMulti(Relation index, int col,
     }
 
     /* 先用旧结构读头：magic/version 在新布局开头也存在，所以安全 */
-    HnswMetaPageData *head = HnswPageGetMeta(page);
+    head = HnswPageGetMeta(page);
 
     if (unlikely(head->magicNumber != HNSW_MAGIC_NUMBER))
         elog(ERROR, "hnsw index is not valid");
@@ -805,7 +808,7 @@ HnswUpdateMetaPageMulti(Relation index, int col,
         HnswUpdateMetaPageInfo(page, updateEntry, entryPoint, insertPage);
     }
     /* ---- 新多列布局 ---- */
-    else if (head->version == HNSW_VERSION_MULTI)
+    else if (HnswIsMultiVersion(head->version))
     {
     	HnswUpdateMetaPageInfoColumn(page, col, updateEntry, entryPoint, insertPage);
     }

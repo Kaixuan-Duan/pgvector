@@ -155,6 +155,8 @@ CreateMetaPageMulti(HnswBuildStateMulti *mstate)
         meta->version     = HNSW_VERSION_MULTI;
         meta->numGraphs   = 2;
         meta->reserved    = 0;
+        meta->headPages[0] = InvalidBlockNumber;
+        meta->headPages[1] = InvalidBlockNumber;
 
         /* graph 0 */
         {
@@ -342,6 +344,7 @@ CreateGraphPagesColumn(HnswBuildState *buildstate, int col)
     Size         maxSize;
     HnswElementTuple etup;
     HnswNeighborTuple ntup;
+    BlockNumber  headPage;
     BlockNumber  insertPage;
     HnswElement  entryPoint;
     Buffer       buf;
@@ -355,6 +358,7 @@ CreateGraphPagesColumn(HnswBuildState *buildstate, int col)
     ntup = palloc0(HNSW_TUPLE_ALLOC_SIZE);
 
     buf = HnswNewBuffer(index, forkNum);
+    headPage = BufferGetBlockNumber(buf);
     page = BufferGetPage(buf);
     HnswInitPage(buf, page);
 
@@ -417,14 +421,7 @@ CreateGraphPagesColumn(HnswBuildState *buildstate, int col)
 
     entryPoint = HnswPtrAccess(base, buildstate->graph->entryPoint);
 
-    /*
-     * 关键改动：单列用 HnswUpdateMetaPage；多列必须写到 metapage 的 graphs[col]
-     * 你需要实现这个函数（或改造旧函数支持 col）
-     */
-    HnswUpdateMetaPageMulti(index, col,
-                            HNSW_UPDATE_ENTRY_ALWAYS,
-                            entryPoint, insertPage,
-                            forkNum, true);
+    HnswInitMetaPageColumn(index, col, entryPoint, headPage, insertPage, forkNum);
 
     pfree(etup);
     pfree(ntup);

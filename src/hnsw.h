@@ -22,7 +22,10 @@
 #define HNSW_NORMALIZE_PROC 4
 
 #define HNSW_VERSION	1
-#define HNSW_VERSION_MULTI  2
+#define HNSW_VERSION_MULTI_LEGACY  2
+#define HNSW_VERSION_MULTI  3
+#define HnswIsMultiVersion(version) \
+	((version) == HNSW_VERSION_MULTI_LEGACY || (version) == HNSW_VERSION_MULTI)
 #define HNSW_MAGIC_NUMBER 0xA953A953
 #define HNSW_PAGE_ID	0xFF90
 
@@ -116,6 +119,8 @@ extern int	hnsw_iterative_scan;
 extern int	hnsw_max_scan_tuples;
 extern double hnsw_scan_mem_multiplier;
 extern int	hnsw_lock_tranche_id;
+extern bool hydex_vacuum_use_head_page;
+extern bool hydex_lex_reuse_fetch;
 
 typedef enum HnswIterativeScanMode
 {
@@ -351,6 +356,9 @@ typedef struct HnswMetaPageDataMulti
 	uint16      reserved;
 
 	HnswMetaPageData graphs[2];
+
+	/* v3 only: immutable head block of each column's page chain. */
+	BlockNumber headPages[2];
 } HnswMetaPageDataMulti;
 
 
@@ -431,15 +439,30 @@ typedef struct HnswScanOpaqueDataMulti
 	int                 col;        /* 当前选中的列（0-based），后续在 rescan 阶段设置 */
 	HnswScanOpaqueData *cols;       /* [nkeys] */
 
-	/* 新增：多 ORDER BY 词典序支持 */
+	/* Scan-lifetime memory context captured in hnswbeginscanmulti */
+	MemoryContext       scanCtx;
+
+	/* 多 ORDER BY 字典序支持 */
 	bool                orderby_inited;
 	int                 norderbys;
 	int                *orderby_cols;   /* [norderbys] 每个 ORDER BY key 对应的 index key col(0-based) */
 	int                 drive_col;      /* driving 列：orderby_cols[0] */
 
-	pairingheap         *tieheap;       /* 当前 d1 组的候选堆（按 d2.. 排） */
-	double               current_d1;    /* 当前 tieheap 所属的 d1 值 */
+	pairingheap        *tieheap;        /* 当前已关闭同距组的候选堆（按 d2.. 排） */
+	double              current_d1;     /* 当前 tieheap 所属的 d1 值 */
+	HnswSearchCandidate *next_sc;       /* 跨批同距边界预读项 x_next（位于 drive_col->tmpCtx） */
+	int64               drive_batch_id; /* 主列候选批次号 */
 
+	/* 扫描级复用回表上下文与元组槽（位于 scanCtx） */
+	struct IndexFetchTableData *lex_fetch;
+	TupleTableSlot     *lex_slot;
+
+	/* 字典序扫描观测统计（DEBUG1） */
+	int64               lex_fetch_inits;
+	int64               lex_fetch_calls;
+	int64               lex_dist_evals;
+	int64               lex_tie_groups;
+	int64               lex_cross_batch_groups;
 } HnswScanOpaqueDataMulti;
 
 typedef HnswScanOpaqueDataMulti *HnswScanOpaqueMulti;
@@ -507,6 +530,8 @@ HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno);
 void		HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing);
 HnswSearchCandidate *HnswEntryCandidate(char *base, HnswElement em, HnswQuery * q, Relation rel, HnswSupport * support, bool loadVec);
 void		HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building);
+void		HnswInitMetaPageColumn(Relation index, int col, HnswElement entryPoint,
+								   BlockNumber headPage, BlockNumber insertPage, ForkNumber forkNum);
 void		HnswUpdateMetaPageMulti(Relation index, int col, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building);
 void		HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m);
 void		HnswAddHeapTid(HnswElement element, ItemPointer heaptid);
