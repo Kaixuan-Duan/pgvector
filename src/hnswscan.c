@@ -16,6 +16,7 @@
 #include "utils/lsyscache.h"       /* get_func_rettype */
 #include "catalog/pg_type.h"       /* FLOAT4OID/FLOAT8OID */
 #include "fmgr.h"                  /* FunctionCall2Coll */
+#include "portability/instr_time.h"
 
 
 /*
@@ -389,14 +390,20 @@ HnswResetLexState(HnswScanOpaqueMulti soMulti)
 		ereport(DEBUG1,
 				(errmsg("hydex lex scan stats: drive_col=%d reuse=%d fetch_inits=" INT64_FORMAT
 						" fetch_calls=" INT64_FORMAT " dist_evals=" INT64_FORMAT
-						" tie_groups=" INT64_FORMAT " cross_batch_groups=" INT64_FORMAT,
+						" tie_groups=" INT64_FORMAT " cross_batch_groups=" INT64_FORMAT
+						" max_tie_group=" INT64_FORMAT " tie_peak_bytes=%zu"
+						" tie_sort_us=%.2f heap_ops_us=%.2f",
 						soMulti->drive_col,
 						hydex_lex_reuse_fetch ? 1 : 0,
 						soMulti->lex_fetch_inits,
 						soMulti->lex_fetch_calls,
 						soMulti->lex_dist_evals,
 						soMulti->lex_tie_groups,
-						soMulti->lex_cross_batch_groups)));
+						soMulti->lex_cross_batch_groups,
+						soMulti->lex_tie_max_items,
+						soMulti->lex_tie_peak_bytes,
+						INSTR_TIME_GET_MILLISEC(soMulti->lex_tie_sort_time) * 1000.0,
+						INSTR_TIME_GET_MILLISEC(soMulti->lex_heap_ops_time) * 1000.0)));
 	}
 
 	HnswReleaseLexFetch(soMulti);
@@ -424,6 +431,11 @@ HnswResetLexState(HnswScanOpaqueMulti soMulti)
 	soMulti->lex_dist_evals = 0;
 	soMulti->lex_tie_groups = 0;
 	soMulti->lex_cross_batch_groups = 0;
+	soMulti->lex_tie_cur_items = 0;
+	soMulti->lex_tie_max_items = 0;
+	soMulti->lex_tie_peak_bytes = 0;
+	INSTR_TIME_SET_ZERO(soMulti->lex_tie_sort_time);
+	INSTR_TIME_SET_ZERO(soMulti->lex_heap_ops_time);
 }
 
 void
@@ -1032,12 +1044,22 @@ hnswgettuplemulti_lex(IndexScanDesc scan, ScanDirection dir)
         /* 1) Emit next ordered TID from the already-closed tie group */
         if (!pairingheap_is_empty(soMulti->tieheap))
         {
-            HnswTieCandidate *tc =
-                (HnswTieCandidate *) pairingheap_remove_first(soMulti->tieheap);
-            ItemPointerData tid = tc->tid;
+            instr_time  t_start;
+            instr_time  t_end;
+            HnswTieCandidate *tc;
+            ItemPointerData tid;
 
+            INSTR_TIME_SET_CURRENT(t_start);
+            tc = (HnswTieCandidate *) pairingheap_remove_first(soMulti->tieheap);
+            tid = tc->tid;
             pfree(tc->dists);
             pfree(tc);
+            if (soMulti->lex_tie_cur_items > 0)
+                soMulti->lex_tie_cur_items--;
+            INSTR_TIME_SET_CURRENT(t_end);
+            INSTR_TIME_SUBTRACT(t_end, t_start);
+            INSTR_TIME_ADD(soMulti->lex_heap_ops_time, t_end);
+            INSTR_TIME_ADD(soMulti->lex_tie_sort_time, t_end);
 
             MemoryContextSwitchTo(oldCtx);
             scan->xs_heaptid = tid;
@@ -1066,17 +1088,25 @@ hnswgettuplemulti_lex(IndexScanDesc scan, ScanDirection dir)
             HnswSearchCandidate *sc = soMulti->next_sc;
             char       *base = NULL;
             HnswElement element = HnswPtrAccess(base, sc->element);
+            int         j;
 
             if (soMulti->drive_batch_id != start_batch)
                 crossed_batch = true;
 
             soMulti->next_sc = NULL;
 
-            for (int j = 0; j < element->heaptidsLength; j++)
+            for (j = 0; j < element->heaptidsLength; j++)
             {
                 ItemPointer tid = &element->heaptids[j];
-                HnswTieCandidate *tc = palloc0(sizeof(*tc));
+                HnswTieCandidate *tc;
+                instr_time  t_group_start;
+                instr_time  t_heap_start;
+                instr_time  t_end;
+                Size        curBytes;
 
+                INSTR_TIME_SET_CURRENT(t_group_start);
+
+                tc = palloc0(sizeof(*tc));
                 tc->tid = *tid;
                 tc->dists = palloc(sizeof(float8) * soMulti->norderbys);
 
@@ -1084,10 +1114,41 @@ hnswgettuplemulti_lex(IndexScanDesc scan, ScanDirection dir)
                 {
                     pfree(tc->dists);
                     pfree(tc);
+                    INSTR_TIME_SET_CURRENT(t_end);
+                    INSTR_TIME_SUBTRACT(t_end, t_group_start);
+                    INSTR_TIME_ADD(soMulti->lex_tie_sort_time, t_end);
                     continue;
                 }
 
+                INSTR_TIME_SET_CURRENT(t_heap_start);
                 pairingheap_add(soMulti->tieheap, &tc->ph_node);
+                INSTR_TIME_SET_CURRENT(t_end);
+
+                {
+                    instr_time  t_heap = t_end;
+                    instr_time  t_group = t_end;
+
+                    INSTR_TIME_SUBTRACT(t_heap, t_heap_start);
+                    INSTR_TIME_SUBTRACT(t_group, t_group_start);
+                    INSTR_TIME_ADD(soMulti->lex_heap_ops_time, t_heap);
+                    INSTR_TIME_ADD(soMulti->lex_tie_sort_time, t_group);
+                }
+
+                soMulti->lex_tie_cur_items++;
+                if (soMulti->lex_tie_cur_items > soMulti->lex_tie_max_items)
+                    soMulti->lex_tie_max_items = soMulti->lex_tie_cur_items;
+
+                curBytes = MAXALIGN(sizeof(pairingheap)) +
+                    MAXALIGN(sizeof(int) * (Size) soMulti->norderbys) +
+                    (Size) soMulti->lex_tie_cur_items *
+                    (MAXALIGN(sizeof(HnswTieCandidate)) +
+                     MAXALIGN(sizeof(float8) * (Size) soMulti->norderbys));
+                if (soMulti->lex_slot != NULL && soMulti->lex_slot->tts_tupleDescriptor != NULL)
+                    curBytes += MAXALIGN(sizeof(TupleTableSlot)) +
+                        (Size) soMulti->lex_slot->tts_tupleDescriptor->natts *
+                        MAXALIGN(sizeof(Datum) + sizeof(bool));
+                if (curBytes > soMulti->lex_tie_peak_bytes)
+                    soMulti->lex_tie_peak_bytes = curBytes;
             }
 
             if (hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF)

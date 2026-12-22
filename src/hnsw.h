@@ -9,6 +9,7 @@
 #include "nodes/execnodes.h"
 #include "port.h"				/* for random() */
 #include "port/atomics.h"
+#include "portability/instr_time.h"
 #include "utils/relptr.h"
 #include "utils/sampling.h"
 #include "pgvector_compat.h"
@@ -564,6 +565,11 @@ typedef struct HnswScanOpaqueDataMulti
 	int64               lex_dist_evals;
 	int64               lex_tie_groups;
 	int64               lex_cross_batch_groups;
+	int64               lex_tie_cur_items;
+	int64               lex_tie_max_items;
+	Size                lex_tie_peak_bytes;
+	instr_time          lex_tie_sort_time;
+	instr_time          lex_heap_ops_time;
 } HnswScanOpaqueDataMulti;
 
 typedef HnswScanOpaqueDataMulti *HnswScanOpaqueMulti;
