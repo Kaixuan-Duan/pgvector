@@ -50,6 +50,7 @@
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "storage/bufmgr.h"
+#include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/datum.h"
 #include "utils/memutils.h"
@@ -68,6 +69,7 @@
 #define PARALLEL_KEY_HNSW_SHARED		UINT64CONST(0xA000000000000001)
 #define PARALLEL_KEY_HNSW_AREA			UINT64CONST(0xA000000000000002)
 #define PARALLEL_KEY_QUERY_TEXT			UINT64CONST(0xA000000000000003)
+#define PARALLEL_KEY_HNSW_SHARED_MULTI	UINT64CONST(0xA000000000000004)
 
 /*
  * Create the metapage
@@ -206,13 +208,28 @@ CreateMetaPageMulti(HnswBuildStateMulti *mstate)
 
 
 /*
+ * Allocate a new index buffer while holding the relation extension lock so
+ * concurrent on-disk inserts on another graph cannot race with flush writes.
+ */
+static Buffer
+HnswBuildNewBuffer(Relation index, ForkNumber forkNum)
+{
+	Buffer		buf;
+
+	LockRelationForExtension(index, ExclusiveLock);
+	buf = HnswNewBuffer(index, forkNum);
+	UnlockRelationForExtension(index, ExclusiveLock);
+	return buf;
+}
+
+/*
  * Add a new page
  */
 static void
 HnswBuildAppendPage(Relation index, Buffer *buf, Page *page, ForkNumber forkNum)
 {
 	/* Add a new page */
-	Buffer		newbuf = HnswNewBuffer(index, forkNum);
+	Buffer		newbuf = HnswBuildNewBuffer(index, forkNum);
 
 	/* Update previous page */
 	HnswPageGetOpaque(*page)->nextblkno = BufferGetBlockNumber(newbuf);
@@ -357,7 +374,7 @@ CreateGraphPagesColumn(HnswBuildState *buildstate, int col)
     etup = palloc0(HNSW_TUPLE_ALLOC_SIZE);
     ntup = palloc0(HNSW_TUPLE_ALLOC_SIZE);
 
-    buf = HnswNewBuffer(index, forkNum);
+    buf = HnswBuildNewBuffer(index, forkNum);
     headPage = BufferGetBlockNumber(buf);
     page = BufferGetPage(buf);
     HnswInitPage(buf, page);
@@ -395,23 +412,49 @@ CreateGraphPagesColumn(HnswBuildState *buildstate, int col)
         {
             element->neighborPage  = element->blkno;
             element->neighborOffno = OffsetNumberNext(element->offno);
+
+            ItemPointerSet(&etup->neighbortid, element->neighborPage, element->neighborOffno);
+
+            if (PageAddItem(page, (Item) etup, etupSize, InvalidOffsetNumber, false, false) != element->offno)
+                elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
+
+            if (PageAddItem(page, (Item) ntup, ntupSize, InvalidOffsetNumber, false, false) != element->neighborOffno)
+                elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
         }
         else
         {
-            element->neighborPage  = element->blkno + 1;
+            /*
+             * Element and neighbor tuples do not fit on the same page.
+             * Allocate the neighbor page before inserting etup so neighbortid
+             * records the exact block number even when another graph extends
+             * the index relation concurrently during parallel selective flush.
+             */
+            Buffer      nbuf = HnswBuildNewBuffer(index, forkNum);
+            Page        npage = BufferGetPage(nbuf);
+
+            HnswInitPage(nbuf, npage);
+            HnswPageGetOpaque(page)->nextblkno = BufferGetBlockNumber(nbuf);
+
+            element->neighborPage  = BufferGetBlockNumber(nbuf);
             element->neighborOffno = FirstOffsetNumber;
+            ItemPointerSet(&etup->neighbortid, element->neighborPage, element->neighborOffno);
+
+            if (PageAddItem(page, (Item) etup, etupSize, InvalidOffsetNumber, false, false) != element->offno)
+                elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
+
+            MarkBufferDirty(buf);
+            UnlockReleaseBuffer(buf);
+
+            LockBuffer(nbuf, BUFFER_LOCK_UNLOCK);
+            CHECK_FOR_INTERRUPTS();
+            LockBuffer(nbuf, BUFFER_LOCK_EXCLUSIVE);
+
+            buf = nbuf;
+            page = npage;
+
+            if (PageAddItem(page, (Item) ntup, ntupSize, InvalidOffsetNumber, false, false) != element->neighborOffno)
+                elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
         }
-
-        ItemPointerSet(&etup->neighbortid, element->neighborPage, element->neighborOffno);
-
-        if (PageAddItem(page, (Item) etup, etupSize, InvalidOffsetNumber, false, false) != element->offno)
-            elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
-
-        if (PageGetFreeSpace(page) < ntupSize)
-            HnswBuildAppendPage(index, &buf, &page, forkNum);
-
-        if (PageAddItem(page, (Item) ntup, ntupSize, InvalidOffsetNumber, false, false) != element->neighborOffno)
-            elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
     }
 
     insertPage = BufferGetBlockNumber(buf);
@@ -508,7 +551,11 @@ FlushPagesColumn(HnswBuildState *buildstate, int col)
 	WriteNeighborTuples(buildstate);
 
 	buildstate->graph->flushed = true;
-	MemoryContextReset(buildstate->graphCtx);
+	if (buildstate->graphCtx != NULL)
+	{
+		MemoryContextDelete(buildstate->graphCtx);
+		buildstate->graphCtx = NULL;
+	}
 }
 
 static bool
@@ -767,7 +814,8 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 
 static bool
 InsertTupleColumn(Relation index, Datum *values, bool *isnull,
-				  ItemPointer heaptid, HnswBuildState *buildstate, int col)
+				  ItemPointer heaptid, HnswBuildState *buildstate, int col,
+				  int64 curRow)
 {
 	HnswGraph  *graph = buildstate->graph;
 	HnswElement element;
@@ -789,7 +837,14 @@ InsertTupleColumn(Relation index, Datum *values, bool *isnull,
 	if (graph->flushed)
 	{
 		LWLockRelease(flushLock);
-		return HnswInsertTupleOnDiskMulti(index, support, value, heaptid, true, col);
+		if (HnswInsertTupleOnDiskMulti(index, support, value, heaptid, true, col))
+		{
+			SpinLockAcquire(&graph->lock);
+			graph->diskInserts++;
+			SpinLockRelease(&graph->lock);
+			return true;
+		}
+		return false;
 	}
 
 	LWLockAcquire(&graph->allocatorLock, LW_EXCLUSIVE);
@@ -802,22 +857,40 @@ InsertTupleColumn(Relation index, Datum *values, bool *isnull,
 
 		if (!graph->flushed)
 		{
+			int64		curTuples;
+
+			SpinLockAcquire(&graph->lock);
+			curTuples = (int64) graph->indtuples;
+			SpinLockRelease(&graph->lock);
+
 			ereport(NOTICE,
 					(errmsg("hnsw graph no longer fits into maintenance_work_mem after " INT64_FORMAT " tuples",
-							(int64) graph->indtuples),
+							curTuples),
 					 errdetail("Building will take significantly more time."),
 					 errhint("Increase maintenance_work_mem to speed up builds.")));
 
+			graph->flushAtRow = (curRow > 0) ? curRow : curTuples;
+			graph->flushAtTuples = curTuples;
 			FlushPagesColumn(buildstate, col);
 		}
 
 		LWLockRelease(flushLock);
-		return HnswInsertTupleOnDiskMulti(index, support, value, heaptid, true, col);
+		if (HnswInsertTupleOnDiskMulti(index, support, value, heaptid, true, col))
+		{
+			SpinLockAcquire(&graph->lock);
+			graph->diskInserts++;
+			SpinLockRelease(&graph->lock);
+			return true;
+		}
+		return false;
 	}
 
 	element = HnswInitElement(base, heaptid, buildstate->m, buildstate->ml,
 							 buildstate->maxLevel, allocator);
 	valuePtr = HnswAlloc(allocator, valueSize);
+
+	if (graph->memoryUsed > graph->peakMemory)
+		graph->peakMemory = graph->memoryUsed;
 
 	LWLockRelease(&graph->allocatorLock);
 
@@ -838,6 +911,7 @@ typedef struct HnswBuildColumnState
 	HnswBuildState *buildstate;
 	int			col;
 	double		progressBase;
+	int64		rowsScanned;
 } HnswBuildColumnState;
 
 /*
@@ -883,6 +957,8 @@ BuildCallbackColumn(Relation index, ItemPointer tid, Datum *values,
 	Datum		vals1[1];
 	bool		nulls1[1];
 
+	columnstate->rowsScanned++;
+
 	if (isnull[columnstate->col])
 		return;
 
@@ -891,7 +967,8 @@ BuildCallbackColumn(Relation index, ItemPointer tid, Datum *values,
 	vals1[0] = values[columnstate->col];
 	nulls1[0] = false;
 
-	if (InsertTupleColumn(index, vals1, nulls1, tid, buildstate, columnstate->col))
+	if (InsertTupleColumn(index, vals1, nulls1, tid, buildstate,
+						  columnstate->col, columnstate->rowsScanned))
 	{
 		SpinLockAcquire(&graph->lock);
 		graph->indtuples++;
@@ -902,6 +979,468 @@ BuildCallbackColumn(Relation index, ItemPointer tid, Datum *values,
 
 	MemoryContextSwitchTo(oldCtx);
 	MemoryContextReset(buildstate->tmpCtx);
+}
+
+/*
+ * Collaborative build helpers (shared scan, unified budget, selective flush)
+ */
+static const char *
+HydexBuildModeName(int mode)
+{
+	switch (mode)
+	{
+		case HYDEX_BUILD_COLUMN:
+			return "column";
+		case HYDEX_BUILD_SHARED_WHOLE:
+			return "shared_whole";
+		case HYDEX_BUILD_SHARED_SELECTIVE:
+			return "shared_selective";
+		default:
+			return "unknown";
+	}
+}
+
+static const char *
+HydexBudgetModeName(int mode)
+{
+	switch (mode)
+	{
+		case HYDEX_BUDGET_FIXED:
+			return "fixed";
+		case HYDEX_BUDGET_SHARED:
+			return "shared";
+		default:
+			return "unknown";
+	}
+}
+
+static Size
+ComputeAuxMemory(Size budgetTotal, int nworkers)
+{
+	Size		aux = (Size) 2 * 1024 * 1024 + (Size) nworkers * (Size) 256 * 1024;
+	Size		maxAux = budgetTotal / 4;
+
+	if (aux > maxAux)
+		aux = maxAux;
+
+	return aux;
+}
+
+static Size
+ComputeSlabSize(Size netBudget)
+{
+	if (netBudget < (Size) 512 * 1024)
+		return (Size) 64 * 1024;
+	if (netBudget <= (Size) 256 * 1024 * 1024)
+		return (Size) 256 * 1024;
+	return (Size) 1024 * 1024;
+}
+
+static Size
+EstElementAllocBytes(int m, int level, Size valueSize, bool serialContext)
+{
+	Size		overhead = serialContext ? 64 : 0;
+	Size		total = 0;
+	int			lc;
+
+	total += MAXALIGN(sizeof(HnswElementData)) + overhead;
+	total += MAXALIGN(sizeof(HnswNeighborArrayPtr) * (Size) (level + 1)) + overhead;
+	for (lc = 0; lc <= level; lc++)
+		total += MAXALIGN(HNSW_NEIGHBOR_ARRAY_SIZE(HnswGetLayerM(m, lc))) + overhead;
+	total += MAXALIGN(valueSize) + overhead;
+
+	return total;
+}
+
+static Size
+SumLiveGraphMemory(HnswBuildStateMulti *mstate)
+{
+	Size		total = 0;
+	int			c;
+
+	for (c = 0; c < mstate->nkeys; c++)
+	{
+		HnswGraph  *g = mstate->cols[c].graph;
+
+		if (!g->flushed)
+			total += g->memoryUsed;
+	}
+	return total;
+}
+
+static void
+UpdatePeakMemoryStats(HnswBuildStateMulti *mstate, int col)
+{
+	HnswGraph  *graph = mstate->cols[col].graph;
+	HnswSharedMulti *shared = mstate->hnswshared;
+	Size		auxMemory = (shared != NULL) ? shared->auxMemory : mstate->auxMemory;
+	Size		liveTotal;
+
+	if (graph->memoryUsed > graph->peakMemory)
+		graph->peakMemory = graph->memoryUsed;
+
+	liveTotal = auxMemory + SumLiveGraphMemory(mstate);
+	if (shared != NULL)
+	{
+		if (liveTotal > shared->peakTotalMemory)
+			shared->peakTotalMemory = liveTotal;
+	}
+	else
+	{
+		if (liveTotal > mstate->peakTotalMemory)
+			mstate->peakTotalMemory = liveTotal;
+	}
+}
+
+/*
+ * Flush one column graph to disk under its exclusive flushLock and reclaim
+ * its build memory (either DSM slabs or serial GenerationContext).
+ */
+static void
+FlushColumnLocked(HnswBuildStateMulti *mstate, int col, bool midBuild)
+{
+	HnswBuildState *bs = &mstate->cols[col];
+	HnswGraph  *graph = bs->graph;
+	HnswSharedMulti *shared = mstate->hnswshared;
+
+	LWLockAcquire(&graph->flushLock, LW_EXCLUSIVE);
+
+	if (!graph->flushed)
+	{
+		int64		curRows = -1;
+		int64		curTuples = -1;
+
+		if (midBuild)
+		{
+			if (shared != NULL)
+				curRows = (int64) pg_atomic_read_u64(&shared->rowsScanned);
+			else
+				curRows = mstate->rowsScanned;
+
+			SpinLockAcquire(&graph->lock);
+			curTuples = (int64) graph->indtuples;
+			SpinLockRelease(&graph->lock);
+
+			ereport(NOTICE,
+					(errmsg("hydex graph col %d no longer fits into maintenance_work_mem after " INT64_FORMAT " tuples (row " INT64_FORMAT ")",
+							col + 1, curTuples, curRows),
+					 errdetail("Switching column %d to on-disk build.", col + 1)));
+		}
+
+		CreateGraphPagesColumn(bs, col);
+		WriteNeighborTuples(bs);
+
+		if (shared != NULL)
+		{
+			int32	   *slabNext = SlabNextFromHnswSharedMulti(shared);
+			int32		s;
+
+			LWLockAcquire(&shared->budgetLock, LW_EXCLUSIVE);
+
+			s = graph->slabHead;
+			while (s >= 0)
+			{
+				int32		next = slabNext[s];
+
+				slabNext[s] = shared->freeSlabHead;
+				shared->freeSlabHead = s;
+				s = next;
+			}
+			graph->slabHead = -1;
+			graph->curSlabOff = 0;
+			graph->slabCount = 0;
+			graph->memoryUsed = 0;
+			HnswPtrStore(bs->hnswarea, graph->head, (HnswElement) NULL);
+			HnswPtrStore(bs->hnswarea, graph->entryPoint, (HnswElement) NULL);
+
+			if (midBuild)
+			{
+				graph->flushAtRow = curRows;
+				graph->flushAtTuples = curTuples;
+			}
+			graph->flushed = true;
+
+			LWLockRelease(&shared->budgetLock);
+		}
+		else
+		{
+			if (bs->graphCtx != NULL)
+			{
+				MemoryContextDelete(bs->graphCtx);
+				bs->graphCtx = NULL;
+			}
+			graph->memoryUsed = 0;
+			graph->chunkUsedEst = 0;
+			HnswPtrStore(bs->hnswarea, graph->head, (HnswElement) NULL);
+			HnswPtrStore(bs->hnswarea, graph->entryPoint, (HnswElement) NULL);
+
+			if (midBuild)
+			{
+				graph->flushAtRow = curRows;
+				graph->flushAtTuples = curTuples;
+			}
+			graph->flushed = true;
+		}
+	}
+
+	LWLockRelease(&graph->flushLock);
+}
+
+/*
+ * Algorithm 3.1: Insert a column value under unified (or fixed) budget with
+ * selective per-graph flush (or whole-graph flush for Variant C ablation).
+ */
+static bool
+InsertTupleCollaborative(HnswBuildStateMulti *mstate, int col,
+						 Datum *values, bool *isnull, ItemPointer heaptid)
+{
+	HnswBuildState *bs = &mstate->cols[col];
+	HnswGraph  *graph = bs->graph;
+	HnswSupport *support = &bs->support;
+	HnswSharedMulti *shared = mstate->hnswshared;
+	char	   *base = bs->hnswarea;
+	Datum		value;
+	Size		valueSize;
+	int			level;
+	Size		elemBytes;
+	bool		isParallel = (shared != NULL);
+	Size		slabSize = isParallel ? shared->slabSize : mstate->slabSize;
+	Size		auxMemory = isParallel ? shared->auxMemory : mstate->auxMemory;
+	Size		netBudget;
+	Size		budgetEff;
+
+	if (!HnswFormIndexValue(&value, values, isnull, bs->typeInfo, support))
+		return false;
+
+	valueSize = VARSIZE_ANY(DatumGetPointer(value));
+	level = HnswComputeElementLevel(bs->ml, bs->maxLevel);
+	elemBytes = EstElementAllocBytes(bs->m, level, valueSize, !isParallel);
+
+	if (isParallel)
+	{
+		netBudget = (Size) shared->numSlabs * slabSize;
+		budgetEff = auxMemory + netBudget;
+	}
+	else
+	{
+		netBudget = (mstate->budgetTotal > auxMemory) ? (mstate->budgetTotal - auxMemory) : 0;
+		budgetEff = mstate->budgetTotal;
+	}
+
+	/* While state[g] == MEM */
+	for (;;)
+	{
+		Size		deltaM;
+		Size		gap = 0;
+		bool		needNewSlab;
+		int			victim = -1;
+		bool		flushAll = false;
+
+		LWLockAcquire(&graph->flushLock, LW_SHARED);
+
+		if (graph->flushed)
+		{
+			LWLockRelease(&graph->flushLock);
+			break;
+		}
+
+		if (isParallel)
+			LWLockAcquire(&shared->budgetLock, LW_EXCLUSIVE);
+
+		/* Estimate conservative Delta M (Algorithm 3.1 line 1) */
+		if (isParallel)
+			needNewSlab = (graph->slabHead < 0 ||
+						   graph->curSlabOff + elemBytes > slabSize);
+		else
+			needNewSlab = (bs->graphCtx == NULL ||
+						   graph->chunkUsedEst + elemBytes + 256 > slabSize);
+
+		deltaM = needNewSlab ? slabSize : 0;
+
+		/* Compute budget gap R (Eq 3.2 - 3.3, or fixed per-column ablation) */
+		if (mstate->budgetMode == HYDEX_BUDGET_FIXED)
+		{
+			Size		capCol;
+
+			if (isParallel)
+				capCol = (Size) graph->maxSlabs * slabSize;
+			else
+				capCol = netBudget / (Size) mstate->nkeys;
+
+			if (graph->memoryUsed + deltaM > capCol)
+				gap = graph->memoryUsed + deltaM - capCol;
+		}
+		else
+		{
+			Size		liveMem = auxMemory + SumLiveGraphMemory(mstate);
+
+			if (liveMem + deltaM > budgetEff)
+				gap = liveMem + deltaM - budgetEff;
+		}
+
+		if (gap == 0)
+		{
+			HnswElement element;
+			Pointer		valuePtr;
+			Size		oldMem = graph->memoryUsed;
+
+			if (!isParallel && bs->graphCtx == NULL)
+			{
+				bs->graphCtx = GenerationContextCreate(mstate->graphParentCtx,
+													   "Hnsw build graph context",
+#if PG_VERSION_NUM >= 150000
+													   0, slabSize,
+#endif
+													   slabSize);
+				graph->memoryUsed = MemoryContextMemAllocated(bs->graphCtx, false);
+				graph->chunkUsedEst = 0;
+				oldMem = graph->memoryUsed;
+			}
+
+			element = HnswInitElementWithLevel(base, heaptid, bs->m, level, &bs->allocator);
+			valuePtr = HnswAlloc(&bs->allocator, valueSize);
+
+			if (!isParallel)
+			{
+				Size		newMem = MemoryContextMemAllocated(bs->graphCtx, false);
+
+				if (newMem > oldMem)
+					graph->chunkUsedEst = elemBytes;
+				else
+					graph->chunkUsedEst += elemBytes;
+				graph->memoryUsed = newMem;
+			}
+
+			UpdatePeakMemoryStats(mstate, col);
+
+			if (isParallel)
+				LWLockRelease(&shared->budgetLock);
+
+			memcpy(valuePtr, DatumGetPointer(value), valueSize);
+			HnswPtrStore(base, element->value, valuePtr);
+			LWLockInitialize(&element->lock, hnsw_lock_tranche_id);
+
+			InsertTupleInMemory(bs, element);
+
+			LWLockRelease(&graph->flushLock);
+			return true;
+		}
+
+		/* gap > 0: select graph(s) to flush */
+		if (mstate->buildMode == HYDEX_BUILD_SHARED_WHOLE)
+		{
+			flushAll = true;
+		}
+		else if (mstate->budgetMode == HYDEX_BUDGET_FIXED)
+		{
+			victim = col;
+		}
+		else
+		{
+			/* Algorithm 3.1 lines 8-13: pick argmax M_{h,free}, tie-break by col */
+			Size		bestFree = 0;
+			int			bestCol = -1;
+			int			c;
+
+			for (c = 0; c < mstate->nkeys; c++)
+			{
+				HnswGraph  *cg = mstate->cols[c].graph;
+
+				if (!cg->flushed && cg->memoryUsed > bestFree)
+				{
+					bestFree = cg->memoryUsed;
+					bestCol = c;
+				}
+			}
+
+			if (deltaM > netBudget || bestCol < 0)
+				victim = col;
+			else
+				victim = bestCol;
+		}
+
+		if (isParallel)
+			LWLockRelease(&shared->budgetLock);
+
+		/* Always release shared flushLock before acquiring any exclusive flushLock */
+		LWLockRelease(&graph->flushLock);
+
+		if (flushAll)
+		{
+			int			c;
+
+			for (c = 0; c < mstate->nkeys; c++)
+				FlushColumnLocked(mstate, c, true);
+		}
+		else
+		{
+			FlushColumnLocked(mstate, victim, true);
+		}
+	}
+
+	/* Algorithm 3.1 line 19: state[g] == DISK -> on-disk insert */
+	if (HnswInsertTupleOnDiskMulti(mstate->index, support, value, heaptid, true, col))
+	{
+		SpinLockAcquire(&graph->lock);
+		graph->diskInserts++;
+		SpinLockRelease(&graph->lock);
+		return true;
+	}
+
+	return false;
+}
+
+/*
+ * Shared heap scan callback: dispatch each row's non-null vector keys to all
+ * columns in one heap scan.
+ */
+static void
+BuildCallbackMulti(Relation index, ItemPointer tid, Datum *values,
+				   bool *isnull, bool tupleIsAlive, void *state)
+{
+	HnswBuildStateMulti *mstate = (HnswBuildStateMulti *) state;
+	HnswSharedMulti *shared = mstate->hnswshared;
+	MemoryContext oldCtx;
+	int			col;
+
+	if (shared != NULL)
+		pg_atomic_fetch_add_u64(&shared->rowsScanned, 1);
+	else
+		mstate->rowsScanned++;
+
+	oldCtx = MemoryContextSwitchTo(mstate->callbackTmpCtx);
+
+	for (col = 0; col < mstate->nkeys; col++)
+	{
+		Datum		vals1[1];
+		bool		nulls1[1];
+
+		if (isnull[col])
+			continue;
+
+		vals1[0] = values[col];
+		nulls1[0] = false;
+
+		if (InsertTupleCollaborative(mstate, col, vals1, nulls1, tid))
+		{
+			HnswGraph  *graph = mstate->cols[col].graph;
+			double		totalTuples = 0;
+			int			c;
+
+			SpinLockAcquire(&graph->lock);
+			graph->indtuples++;
+			SpinLockRelease(&graph->lock);
+
+			for (c = 0; c < mstate->nkeys; c++)
+				totalTuples += mstate->cols[c].graph->indtuples;
+
+			pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
+										 (int64) totalTuples);
+		}
+	}
+
+	MemoryContextSwitchTo(oldCtx);
+	MemoryContextReset(mstate->callbackTmpCtx);
 }
 
 
@@ -919,6 +1458,15 @@ InitGraph(HnswGraph * graph, char *base, Size memoryTotal)
 	HnswPtrStore(base, graph->entryPoint, (HnswElement) NULL);
 	graph->memoryUsed = 0;
 	graph->memoryTotal = memoryTotal;
+	graph->slabHead = -1;
+	graph->curSlabOff = 0;
+	graph->slabCount = 0;
+	graph->maxSlabs = 0;
+	graph->chunkUsedEst = 0;
+	graph->peakMemory = 0;
+	graph->flushAtRow = -1;
+	graph->flushAtTuples = -1;
+	graph->diskInserts = 0;
 	graph->flushed = false;
 	graph->indtuples = 0;
 	SpinLockInit(&graph->lock);
@@ -947,7 +1495,7 @@ HnswMemoryContextAlloc(Size size, void *state)
 	HnswBuildState *buildstate = (HnswBuildState *) state;
 	void	   *chunk = MemoryContextAlloc(buildstate->graphCtx, size);
 
-	buildstate->graphData.memoryUsed = MemoryContextMemAllocated(buildstate->graphCtx, false);
+	buildstate->graph->memoryUsed = MemoryContextMemAllocated(buildstate->graphCtx, false);
 
 	return chunk;
 }
@@ -962,6 +1510,44 @@ HnswSharedMemoryAlloc(Size size, void *state)
 	void	   *chunk = buildstate->hnswarea + buildstate->graph->memoryUsed;
 
 	buildstate->graph->memoryUsed += MAXALIGN(size);
+	return chunk;
+}
+
+/*
+ * Unified DSM slab-pool allocator for parallel collaborative multi-column build.
+ * Caller must hold shared->budgetLock exclusively and have verified R == 0.
+ */
+static void *
+HnswSharedSlabAlloc(Size size, void *state)
+{
+	HnswBuildState *buildstate = (HnswBuildState *) state;
+	HnswSharedMulti *shared = buildstate->hnswsharedmulti;
+	HnswGraph  *graph = buildstate->graph;
+	int32	   *slabNext = SlabNextFromHnswSharedMulti(shared);
+	Size		aligned = MAXALIGN(size);
+	char	   *chunk;
+
+	if (aligned > shared->slabSize)
+		elog(ERROR, "hydex allocation size %zu exceeds slab size %zu",
+			 aligned, shared->slabSize);
+
+	if (graph->slabHead < 0 || graph->curSlabOff + aligned > shared->slabSize)
+	{
+		int32		s = shared->freeSlabHead;
+
+		if (s < 0)
+			elog(ERROR, "hydex shared slab pool exhausted unexpectedly");
+
+		shared->freeSlabHead = slabNext[s];
+		slabNext[s] = graph->slabHead;
+		graph->slabHead = s;
+		graph->curSlabOff = (s == 0 ? MAXALIGN(1) : 0);
+		graph->slabCount++;
+		graph->memoryUsed = (Size) graph->slabCount * shared->slabSize;
+	}
+
+	chunk = buildstate->hnswarea + (Size) graph->slabHead * shared->slabSize + graph->curSlabOff;
+	graph->curSlabOff += aligned;
 	return chunk;
 }
 
@@ -1033,8 +1619,9 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 
 
 static void
-InitBuildStateColumn(HnswBuildState *buildstate, Relation heap, Relation index,
-					 IndexInfo *indexInfo, ForkNumber forkNum, int col)
+InitBuildStateColumnInternal(HnswBuildState *buildstate, Relation heap, Relation index,
+							 IndexInfo *indexInfo, ForkNumber forkNum, int col,
+							 bool createGraphCtx, bool createTmpCtx)
 {
 	MemSet(buildstate, 0, sizeof(HnswBuildState));
 
@@ -1083,28 +1670,49 @@ InitBuildStateColumn(HnswBuildState *buildstate, Relation heap, Relation index,
 	buildstate->ml = HnswGetMl(buildstate->m);
 	buildstate->maxLevel = HnswGetMaxLevel(buildstate->m);
 
-	buildstate->graphCtx = GenerationContextCreate(CurrentMemoryContext,
-												   "Hnsw build graph context",
+	if (createGraphCtx)
+		buildstate->graphCtx = GenerationContextCreate(CurrentMemoryContext,
+													   "Hnsw build graph context",
 #if PG_VERSION_NUM >= 150000
-												   1024 * 1024, 1024 * 1024,
+													   1024 * 1024, 1024 * 1024,
 #endif
-												   1024 * 1024);
-	buildstate->tmpCtx = AllocSetContextCreate(CurrentMemoryContext,
-											   "Hnsw build temporary context",
-											   ALLOCSET_DEFAULT_SIZES);
+													   1024 * 1024);
+	else
+		buildstate->graphCtx = NULL;
+
+	if (createTmpCtx)
+		buildstate->tmpCtx = AllocSetContextCreate(CurrentMemoryContext,
+												   "Hnsw build temporary context",
+												   ALLOCSET_DEFAULT_SIZES);
+	else
+		buildstate->tmpCtx = NULL;
 
 	InitAllocator(&buildstate->allocator, &HnswMemoryContextAlloc, buildstate);
 
 	buildstate->hnswleader = NULL;
 	buildstate->hnswshared = NULL;
+	buildstate->hnswsharedmulti = NULL;
 	buildstate->hnswarea = NULL;
 }
 
 static void
-InitBuildStateMulti(HnswBuildStateMulti *buildstatemulti,
-                    Relation heap, Relation index, IndexInfo *indexInfo, ForkNumber forkNum)
+InitBuildStateColumn(HnswBuildState *buildstate, Relation heap, Relation index,
+					 IndexInfo *indexInfo, ForkNumber forkNum, int col)
 {
-	int nkeys = indexInfo->ii_NumIndexKeyAttrs;
+	InitBuildStateColumnInternal(buildstate, heap, index, indexInfo, forkNum,
+								 col, true, true);
+}
+
+static void
+InitBuildStateMulti(HnswBuildStateMulti *buildstatemulti,
+					Relation heap, Relation index, IndexInfo *indexInfo, ForkNumber forkNum)
+{
+	int			nkeys = indexInfo->ii_NumIndexKeyAttrs;
+	Size		netBudget;
+	bool		isColumnMode;
+	int			col;
+
+	MemSet(buildstatemulti, 0, sizeof(HnswBuildStateMulti));
 
 	buildstatemulti->heap = heap;
 	buildstatemulti->index = index;
@@ -1112,11 +1720,33 @@ InitBuildStateMulti(HnswBuildStateMulti *buildstatemulti,
 	buildstatemulti->forkNum = forkNum;
 	buildstatemulti->nkeys = nkeys;
 
+	buildstatemulti->buildMode = hydex_build_mode;
+	buildstatemulti->budgetMode = hydex_memory_budget_mode;
+	buildstatemulti->budgetTotal = (Size) maintenance_work_mem * 1024L;
+	buildstatemulti->auxMemory = ComputeAuxMemory(buildstatemulti->budgetTotal, 0);
+	netBudget = (buildstatemulti->budgetTotal > buildstatemulti->auxMemory) ?
+		(buildstatemulti->budgetTotal - buildstatemulti->auxMemory) : 0;
+	buildstatemulti->slabSize = ComputeSlabSize(netBudget);
+	buildstatemulti->peakTotalMemory = buildstatemulti->auxMemory;
+	buildstatemulti->rowsScanned = 0;
+	buildstatemulti->heapScans = 0;
+	buildstatemulti->workersLaunched = 0;
+
+	buildstatemulti->graphParentCtx = CurrentMemoryContext;
+	isColumnMode = (buildstatemulti->buildMode == HYDEX_BUILD_COLUMN);
+
+	if (!isColumnMode)
+		buildstatemulti->callbackTmpCtx = AllocSetContextCreate(CurrentMemoryContext,
+																"Hydex collaborative build tmp context",
+																ALLOCSET_DEFAULT_SIZES);
+	else
+		buildstatemulti->callbackTmpCtx = NULL;
+
 	buildstatemulti->cols = (HnswBuildState *) palloc0(sizeof(HnswBuildState) * nkeys);
 
-	for (int col = 0; col < nkeys; col++)
-		InitBuildStateColumn(&buildstatemulti->cols[col], heap, index, indexInfo,
-							 forkNum, col);
+	for (col = 0; col < nkeys; col++)
+		InitBuildStateColumnInternal(&buildstatemulti->cols[col], heap, index, indexInfo,
+									 forkNum, col, isColumnMode, isColumnMode);
 }
 
 /*
@@ -1125,8 +1755,16 @@ InitBuildStateMulti(HnswBuildStateMulti *buildstatemulti,
 static void
 FreeBuildState(HnswBuildState * buildstate)
 {
-	MemoryContextDelete(buildstate->graphCtx);
-	MemoryContextDelete(buildstate->tmpCtx);
+	if (buildstate->graphCtx != NULL)
+	{
+		MemoryContextDelete(buildstate->graphCtx);
+		buildstate->graphCtx = NULL;
+	}
+	if (buildstate->tmpCtx != NULL)
+	{
+		MemoryContextDelete(buildstate->tmpCtx);
+		buildstate->tmpCtx = NULL;
+	}
 }
 
 /*
@@ -1193,6 +1831,7 @@ HnswParallelScanAndInsert(Relation heapRel, Relation indexRel, HnswShared * hnsw
 		columnstate.buildstate = &buildstate;
 		columnstate.col = hnswshared->buildCol;
 		columnstate.progressBase = hnswshared->progressBase;
+		columnstate.rowsScanned = 0;
 
 		reltuples = table_index_build_scan(heapRel, indexRel, indexInfo,
 										   true, progress, BuildCallbackColumn,
@@ -1222,12 +1861,115 @@ HnswParallelScanAndInsert(Relation heapRel, Relation indexRel, HnswShared * hnsw
 }
 
 /*
+ * Within leader, wait for end of collaborative parallel heap scan
+ */
+static double
+ParallelHeapScanMulti(HnswBuildStateMulti *mstate)
+{
+	HnswSharedMulti *shared = mstate->hnswleader->hnswshared;
+	int			nparticipants = mstate->hnswleader->nparticipants;
+	double		reltuples;
+
+	for (;;)
+	{
+		SpinLockAcquire(&shared->mutex);
+		if (shared->nparticipantsdone == nparticipants)
+		{
+			reltuples = shared->reltuples;
+			SpinLockRelease(&shared->mutex);
+			break;
+		}
+		SpinLockRelease(&shared->mutex);
+
+		ConditionVariableSleep(&shared->workersdonecv,
+							   WAIT_EVENT_PARALLEL_CREATE_INDEX_SCAN);
+	}
+
+	ConditionVariableCancelSleep();
+
+	return reltuples;
+}
+
+/*
+ * Perform one participant's portion of a parallel collaborative multi-column build
+ */
+static void
+HnswParallelMultiScanAndInsert(Relation heapRel, Relation indexRel,
+							   HnswSharedMulti *shared, char *hnswarea, bool progress)
+{
+	HnswBuildStateMulti localstate;
+	IndexInfo  *indexInfo;
+	TableScanDesc scan;
+	double		reltuples;
+	int			col;
+
+	MemSet(&localstate, 0, sizeof(HnswBuildStateMulti));
+
+	indexInfo = BuildIndexInfo(indexRel);
+	indexInfo->ii_Concurrent = shared->isconcurrent;
+
+	localstate.heap = heapRel;
+	localstate.index = indexRel;
+	localstate.indexInfo = indexInfo;
+	localstate.forkNum = MAIN_FORKNUM;
+	localstate.nkeys = shared->nkeys;
+	localstate.buildMode = shared->buildMode;
+	localstate.budgetMode = shared->budgetMode;
+	localstate.budgetTotal = shared->budgetTotal;
+	localstate.auxMemory = shared->auxMemory;
+	localstate.slabSize = shared->slabSize;
+	localstate.graphParentCtx = CurrentMemoryContext;
+	localstate.callbackTmpCtx = AllocSetContextCreate(CurrentMemoryContext,
+													  "Hydex parallel collaborative tmp context",
+													  ALLOCSET_DEFAULT_SIZES);
+	localstate.hnswshared = shared;
+	localstate.hnswarea = hnswarea;
+	localstate.cols = (HnswBuildState *) palloc0(sizeof(HnswBuildState) * shared->nkeys);
+
+	for (col = 0; col < shared->nkeys; col++)
+	{
+		HnswBuildState *bs = &localstate.cols[col];
+
+		InitBuildStateColumnInternal(bs, heapRel, indexRel, indexInfo,
+									 MAIN_FORKNUM, col, false, false);
+		bs->graph = &shared->graphs[col];
+		bs->hnswarea = hnswarea;
+		bs->hnswsharedmulti = shared;
+		InitAllocator(&bs->allocator, &HnswSharedSlabAlloc, bs);
+	}
+
+	scan = table_beginscan_parallel(heapRel,
+									ParallelTableScanFromHnswSharedMulti(shared));
+	reltuples = table_index_build_scan(heapRel, indexRel, indexInfo,
+									   true, progress, BuildCallbackMulti,
+									   (void *) &localstate, scan);
+
+	SpinLockAcquire(&shared->mutex);
+	shared->nparticipantsdone++;
+	shared->reltuples += reltuples;
+	SpinLockRelease(&shared->mutex);
+
+	if (progress)
+		ereport(DEBUG1, (errmsg("leader processed " INT64_FORMAT " tuples (collaborative)", (int64) reltuples)));
+	else
+		ereport(DEBUG1, (errmsg("worker processed " INT64_FORMAT " tuples (collaborative)", (int64) reltuples)));
+
+	ConditionVariableSignal(&shared->workersdonecv);
+
+	for (col = 0; col < shared->nkeys; col++)
+		FreeBuildState(&localstate.cols[col]);
+	pfree(localstate.cols);
+	MemoryContextDelete(localstate.callbackTmpCtx);
+}
+
+/*
  * Perform work within a launched parallel process
  */
 void
 HnswParallelBuildMain(dsm_segment *seg, shm_toc *toc)
 {
 	char	   *sharedquery;
+	HnswSharedMulti *sharedmulti;
 	HnswShared *hnswshared;
 	char	   *hnswarea;
 	Relation	heapRel;
@@ -1242,7 +1984,33 @@ HnswParallelBuildMain(dsm_segment *seg, shm_toc *toc)
 	/* Report the query string from leader */
 	pgstat_report_activity(STATE_RUNNING, debug_query_string);
 
-	/* Look up shared state */
+	/* Check whether this is a collaborative multi-column parallel build */
+	sharedmulti = shm_toc_lookup(toc, PARALLEL_KEY_HNSW_SHARED_MULTI, true);
+	if (sharedmulti != NULL)
+	{
+		if (!sharedmulti->isconcurrent)
+		{
+			heapLockmode = ShareLock;
+			indexLockmode = AccessExclusiveLock;
+		}
+		else
+		{
+			heapLockmode = ShareUpdateExclusiveLock;
+			indexLockmode = RowExclusiveLock;
+		}
+
+		heapRel = table_open(sharedmulti->heaprelid, heapLockmode);
+		indexRel = index_open(sharedmulti->indexrelid, indexLockmode);
+		hnswarea = shm_toc_lookup(toc, PARALLEL_KEY_HNSW_AREA, false);
+
+		HnswParallelMultiScanAndInsert(heapRel, indexRel, sharedmulti, hnswarea, false);
+
+		index_close(indexRel, indexLockmode);
+		table_close(heapRel, heapLockmode);
+		return;
+	}
+
+	/* Legacy single-column / per-column Variant B parallel build */
 	hnswshared = shm_toc_lookup(toc, PARALLEL_KEY_HNSW_SHARED, false);
 
 	/* Open relations using lock modes known to be obtained by index.c */
@@ -1287,6 +2055,17 @@ HnswEndParallel(HnswLeader * hnswleader)
 	ExitParallelMode();
 }
 
+static void
+HnswEndParallelMulti(HnswLeaderMulti *hnswleader)
+{
+	WaitForParallelWorkersToFinish(hnswleader->pcxt);
+
+	if (IsMVCCSnapshot(hnswleader->snapshot))
+		UnregisterSnapshot(hnswleader->snapshot);
+	DestroyParallelContext(hnswleader->pcxt);
+	ExitParallelMode();
+}
+
 /*
  * Return size of shared memory required for parallel index build
  */
@@ -1294,6 +2073,16 @@ static Size
 ParallelEstimateShared(Relation heap, Snapshot snapshot)
 {
 	return add_size(BUFFERALIGN(sizeof(HnswShared)), table_parallelscan_estimate(heap, snapshot));
+}
+
+static Size
+ParallelEstimateSharedMulti(Relation heap, Snapshot snapshot, int32 numSlabs)
+{
+	Size		sz = BUFFERALIGN(sizeof(HnswSharedMulti));
+
+	sz = add_size(sz, BUFFERALIGN(sizeof(int32) * (Size) numSlabs));
+	sz = add_size(sz, table_parallelscan_estimate(heap, snapshot));
+	return sz;
 }
 
 /*
@@ -1468,6 +2257,181 @@ HnswBeginParallelColumn(HnswBuildState * buildstate, bool isconcurrent, int requ
 }
 
 /*
+ * Begin parallel collaborative multi-column build with a unified DSM slab pool.
+ */
+static void
+HnswBeginParallelMulti(HnswBuildStateMulti *mstate, bool isconcurrent, int request)
+{
+	ParallelContext *pcxt;
+	Snapshot	snapshot;
+	Size		budgetTotal;
+	Size		auxMemory;
+	Size		netBudget;
+	Size		slabSize;
+	int32		numSlabs;
+	Size		estshared;
+	Size		estarea;
+	HnswSharedMulti *shared;
+	int32	   *slabNext;
+	char	   *hnswarea;
+	HnswLeaderMulti *leader = (HnswLeaderMulti *) palloc0(sizeof(HnswLeaderMulti));
+	bool		leaderparticipates = true;
+	int			querylen = 0;
+	int32		i;
+	int			col;
+
+#ifdef DISABLE_LEADER_PARTICIPATION
+	leaderparticipates = false;
+#endif
+
+	budgetTotal = (Size) maintenance_work_mem * 1024L;
+	auxMemory = ComputeAuxMemory(budgetTotal, request);
+	netBudget = (budgetTotal > auxMemory) ? (budgetTotal - auxMemory) : 0;
+	slabSize = ComputeSlabSize(netBudget);
+	numSlabs = (int32) (netBudget / slabSize);
+	if (numSlabs < 1)
+	{
+		slabSize = (Size) 64 * 1024;
+		numSlabs = Max(1, (int32) (netBudget / slabSize));
+	}
+	estarea = (Size) numSlabs * slabSize;
+
+	EnterParallelMode();
+	Assert(request > 0);
+	pcxt = CreateParallelContext("hybrid_vector", "HnswParallelBuildMain", request);
+
+	if (!isconcurrent)
+		snapshot = SnapshotAny;
+	else
+		snapshot = RegisterSnapshot(GetTransactionSnapshot());
+
+	estshared = ParallelEstimateSharedMulti(mstate->heap, snapshot, numSlabs);
+	shm_toc_estimate_chunk(&pcxt->estimator, estshared);
+	shm_toc_estimate_chunk(&pcxt->estimator, estarea);
+	shm_toc_estimate_keys(&pcxt->estimator, 2);
+
+	if (debug_query_string)
+	{
+		querylen = strlen(debug_query_string);
+		shm_toc_estimate_chunk(&pcxt->estimator, querylen + 1);
+		shm_toc_estimate_keys(&pcxt->estimator, 1);
+	}
+
+	InitializeParallelDSM(pcxt);
+
+	/* Back out cleanly to serial collaborative build if DSM unavailable */
+	if (pcxt->seg == NULL)
+	{
+		if (IsMVCCSnapshot(snapshot))
+			UnregisterSnapshot(snapshot);
+		DestroyParallelContext(pcxt);
+		ExitParallelMode();
+		pfree(leader);
+		return;
+	}
+
+	shared = (HnswSharedMulti *) shm_toc_allocate(pcxt->toc, estshared);
+	MemSet(shared, 0, sizeof(HnswSharedMulti));
+
+	shared->heaprelid = RelationGetRelid(mstate->heap);
+	shared->indexrelid = RelationGetRelid(mstate->index);
+	shared->isconcurrent = isconcurrent;
+	shared->nkeys = mstate->nkeys;
+	shared->buildMode = mstate->buildMode;
+	shared->budgetMode = mstate->budgetMode;
+	shared->budgetTotal = budgetTotal;
+	shared->auxMemory = auxMemory;
+	shared->slabSize = slabSize;
+	shared->numSlabs = numSlabs;
+
+	ConditionVariableInit(&shared->workersdonecv);
+	SpinLockInit(&shared->mutex);
+	shared->nparticipantsdone = 0;
+	shared->reltuples = 0;
+
+	HnswInitLockTranche();
+	LWLockInitialize(&shared->budgetLock, hnsw_lock_tranche_id);
+	shared->freeSlabHead = 0;
+	shared->peakTotalMemory = auxMemory;
+	pg_atomic_init_u64(&shared->rowsScanned, 0);
+
+	slabNext = SlabNextFromHnswSharedMulti(shared);
+	for (i = 0; i < numSlabs - 1; i++)
+		slabNext[i] = i + 1;
+	slabNext[numSlabs - 1] = -1;
+
+	table_parallelscan_initialize(mstate->heap,
+								  ParallelTableScanFromHnswSharedMulti(shared),
+								  snapshot);
+
+	hnswarea = (char *) shm_toc_allocate(pcxt->toc, estarea);
+
+	for (col = 0; col < mstate->nkeys; col++)
+	{
+		int32		colMaxSlabs;
+
+		InitGraph(&shared->graphs[col], hnswarea, estarea);
+		if (mstate->budgetMode == HYDEX_BUDGET_FIXED)
+			colMaxSlabs = Max(1, numSlabs / mstate->nkeys);
+		else
+			colMaxSlabs = numSlabs;
+		shared->graphs[col].maxSlabs = colMaxSlabs;
+	}
+
+	shm_toc_insert(pcxt->toc, PARALLEL_KEY_HNSW_SHARED_MULTI, shared);
+	shm_toc_insert(pcxt->toc, PARALLEL_KEY_HNSW_AREA, hnswarea);
+
+	if (debug_query_string)
+	{
+		char	   *sharedquery;
+
+		sharedquery = (char *) shm_toc_allocate(pcxt->toc, querylen + 1);
+		memcpy(sharedquery, debug_query_string, querylen + 1);
+		shm_toc_insert(pcxt->toc, PARALLEL_KEY_QUERY_TEXT, sharedquery);
+	}
+
+	LaunchParallelWorkers(pcxt);
+	leader->pcxt = pcxt;
+	leader->nparticipants = pcxt->nworkers_launched + (leaderparticipates ? 1 : 0);
+	leader->hnswshared = shared;
+	leader->snapshot = snapshot;
+	leader->hnswarea = hnswarea;
+
+	/* Back out cleanly to serial collaborative build if 0 workers launched */
+	if (pcxt->nworkers_launched == 0)
+	{
+		HnswEndParallelMulti(leader);
+		pfree(leader);
+		return;
+	}
+
+	ereport(DEBUG1, (errmsg("hydex collaborative build using %d parallel workers (slabs=%d slab_bytes=%zu)",
+							pcxt->nworkers_launched, numSlabs, slabSize)));
+
+	mstate->hnswleader = leader;
+	mstate->hnswshared = shared;
+	mstate->hnswarea = hnswarea;
+	mstate->auxMemory = auxMemory;
+	mstate->slabSize = slabSize;
+	mstate->workersLaunched = pcxt->nworkers_launched;
+
+	for (col = 0; col < mstate->nkeys; col++)
+	{
+		HnswBuildState *bs = &mstate->cols[col];
+
+		bs->graph = &shared->graphs[col];
+		bs->hnswarea = hnswarea;
+		bs->hnswsharedmulti = shared;
+		InitAllocator(&bs->allocator, &HnswSharedSlabAlloc, bs);
+	}
+
+	if (leaderparticipates)
+		HnswParallelMultiScanAndInsert(mstate->heap, mstate->index, shared, hnswarea, true);
+
+	WaitForParallelWorkersToAttach(pcxt);
+}
+
+/*
  * Compute parallel workers
  */
 static int
@@ -1528,16 +2492,37 @@ BuildGraph(HnswBuildState * buildstate, ForkNumber forkNum)
 }
 
 static void
-BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
+LogHydexBuildStats(HnswBuildStateMulti *mstate)
+{
+	HnswGraph  *g0 = &mstate->cols[0].graphData;
+	HnswGraph  *g1 = (mstate->nkeys > 1) ? &mstate->cols[1].graphData : g0;
+
+	ereport(DEBUG1,
+			(errmsg("hydex build stats: mode=%s budget_mode=%s parallel=%d workers=%d heap_scans=%d rows=" INT64_FORMAT
+					" budget_bytes=%zu aux_bytes=%zu slab_bytes=%zu peak_total_bytes=%zu"
+					" col0=(tuples=" INT64_FORMAT " peak_bytes=%zu flush_row=" INT64_FORMAT " flush_tuples=" INT64_FORMAT " disk_inserts=" INT64_FORMAT ")"
+					" col1=(tuples=" INT64_FORMAT " peak_bytes=%zu flush_row=" INT64_FORMAT " flush_tuples=" INT64_FORMAT " disk_inserts=" INT64_FORMAT ")",
+					HydexBuildModeName(mstate->buildMode),
+					HydexBudgetModeName(mstate->budgetMode),
+					mstate->workersLaunched > 0 ? 1 : 0,
+					mstate->workersLaunched,
+					mstate->heapScans,
+					mstate->rowsScanned,
+					mstate->budgetTotal,
+					mstate->auxMemory,
+					mstate->slabSize,
+					mstate->peakTotalMemory,
+					(int64) g0->indtuples, g0->peakMemory, g0->flushAtRow, g0->flushAtTuples, g0->diskInserts,
+					(int64) g1->indtuples, g1->peakMemory, g1->flushAtRow, g1->flushAtTuples, g1->diskInserts)));
+}
+
+static void
+BuildGraphMultiColumn(HnswBuildStateMulti *buildstatemulti, ForkNumber forkNum)
 {
 	double		progressBase = 0;
+	int			col;
 
-	pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE,
-								 PROGRESS_HNSW_PHASE_LOAD);
-
-	CreateMetaPageMulti(buildstatemulti);
-
-	for (int col = 0; col < buildstatemulti->nkeys; col++)
+	for (col = 0; col < buildstatemulti->nkeys; col++)
 	{
 		HnswBuildState *buildstate = &buildstatemulti->cols[col];
 		int			parallel_workers = 0;
@@ -1554,8 +2539,14 @@ BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
 		{
 			double		reltuples;
 
+			buildstatemulti->heapScans++;
+
 			if (buildstate->hnswleader)
+			{
+				if (buildstate->hnswleader->pcxt->nworkers_launched > buildstatemulti->workersLaunched)
+					buildstatemulti->workersLaunched = buildstate->hnswleader->pcxt->nworkers_launched;
 				reltuples = ParallelHeapScan(buildstate);
+			}
 			else
 			{
 				HnswBuildColumnState columnstate;
@@ -1563,6 +2554,7 @@ BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
 				columnstate.buildstate = buildstate;
 				columnstate.col = col;
 				columnstate.progressBase = progressBase;
+				columnstate.rowsScanned = 0;
 
 				reltuples = table_index_build_scan(buildstatemulti->heap,
 												   buildstatemulti->index,
@@ -1574,6 +2566,8 @@ BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
 			}
 
 			buildstate->reltuples = (col == 0) ? reltuples : 0;
+			if (col == 0)
+				buildstatemulti->rowsScanned = (int64) reltuples;
 		}
 
 		buildstate->indtuples = buildstate->graph->indtuples;
@@ -1582,6 +2576,16 @@ BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
 			FlushPagesColumn(buildstate, col);
 
 		buildstate->indtuples = buildstate->graph->indtuples;
+
+		/* Preserve graph metrics locally before DSM teardown */
+		if (buildstate->graph != &buildstate->graphData)
+		{
+			buildstate->graphData = *buildstate->graph;
+			buildstate->graph = &buildstate->graphData;
+		}
+
+		if (buildstatemulti->auxMemory + buildstate->graphData.peakMemory > buildstatemulti->peakTotalMemory)
+			buildstatemulti->peakTotalMemory = buildstatemulti->auxMemory + buildstate->graphData.peakMemory;
 
 		if (buildstate->hnswleader)
 		{
@@ -1593,6 +2597,94 @@ BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
 	}
 
 	(void) forkNum;
+}
+
+static void
+BuildGraphMultiCollaborative(HnswBuildStateMulti *mstate, ForkNumber forkNum)
+{
+	int			parallel_workers = 0;
+	double		reltuples = 0;
+	int			col;
+
+	if (mstate->heap != NULL)
+		parallel_workers = ComputeParallelWorkers(mstate->heap, mstate->index);
+
+	if (parallel_workers > 0)
+		HnswBeginParallelMulti(mstate, mstate->indexInfo->ii_Concurrent, parallel_workers);
+
+	if (mstate->heap != NULL)
+	{
+		mstate->heapScans = 1;
+
+		if (mstate->hnswleader != NULL)
+		{
+			reltuples = ParallelHeapScanMulti(mstate);
+		}
+		else
+		{
+			reltuples = table_index_build_scan(mstate->heap, mstate->index,
+											   mstate->indexInfo, true, true,
+											   BuildCallbackMulti,
+											   (void *) mstate, NULL);
+		}
+
+		mstate->cols[0].reltuples = reltuples;
+	}
+
+	/* Flush any graphs still remaining in memory at end of scan */
+	for (col = 0; col < mstate->nkeys; col++)
+	{
+		if (!mstate->cols[col].graph->flushed)
+			FlushColumnLocked(mstate, col, false);
+	}
+
+	/* Snapshot shared metrics into local state before DSM teardown */
+	if (mstate->hnswshared != NULL)
+	{
+		mstate->rowsScanned = (int64) pg_atomic_read_u64(&mstate->hnswshared->rowsScanned);
+		mstate->peakTotalMemory = mstate->hnswshared->peakTotalMemory;
+	}
+
+	for (col = 0; col < mstate->nkeys; col++)
+	{
+		HnswBuildState *bs = &mstate->cols[col];
+
+		if (bs->graph != &bs->graphData)
+		{
+			bs->graphData = *bs->graph;
+			bs->graph = &bs->graphData;
+		}
+		bs->indtuples = bs->graphData.indtuples;
+		bs->hnswarea = NULL;
+		bs->hnswsharedmulti = NULL;
+	}
+
+	if (mstate->hnswleader != NULL)
+	{
+		HnswEndParallelMulti(mstate->hnswleader);
+		pfree(mstate->hnswleader);
+		mstate->hnswleader = NULL;
+		mstate->hnswshared = NULL;
+		mstate->hnswarea = NULL;
+	}
+
+	(void) forkNum;
+}
+
+static void
+BuildGraphMulti(HnswBuildStateMulti * buildstatemulti, ForkNumber forkNum)
+{
+	pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE,
+								 PROGRESS_HNSW_PHASE_LOAD);
+
+	CreateMetaPageMulti(buildstatemulti);
+
+	if (buildstatemulti->buildMode == HYDEX_BUILD_COLUMN || buildstatemulti->nkeys <= 1)
+		BuildGraphMultiColumn(buildstatemulti, forkNum);
+	else
+		BuildGraphMultiCollaborative(buildstatemulti, forkNum);
+
+	LogHydexBuildStats(buildstatemulti);
 }
 /*
  * Build the index
@@ -1632,7 +2724,11 @@ BuildIndexMulti(Relation heap, Relation index, IndexInfo *indexInfo,
 
 	for (int i = 0; i < buildstatemulti->nkeys; i++)
 		FreeBuildState(&buildstatemulti->cols[i]);
-
+	if (buildstatemulti->callbackTmpCtx != NULL)
+	{
+		MemoryContextDelete(buildstatemulti->callbackTmpCtx);
+		buildstatemulti->callbackTmpCtx = NULL;
+	}
 }
 /*
  * Build the index for a logged table

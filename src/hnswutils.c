@@ -346,18 +346,27 @@ HnswAlloc(HnswAllocator * allocator, Size size)
 }
 
 /*
- * Allocate an element
+ * Compute a random level for a new HNSW element
  */
-HnswElement
-HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel, HnswAllocator * allocator)
+int
+HnswComputeElementLevel(double ml, int maxLevel)
 {
-	HnswElement element = HnswAlloc(allocator, sizeof(HnswElementData));
-
 	int			level = (int) (-log(RandomDouble()) * ml);
 
 	/* Cap level */
 	if (level > maxLevel)
 		level = maxLevel;
+
+	return level;
+}
+
+/*
+ * Allocate an element with a precomputed level
+ */
+HnswElement
+HnswInitElementWithLevel(char *base, ItemPointer heaptid, int m, int level, HnswAllocator * allocator)
+{
+	HnswElement element = HnswAlloc(allocator, sizeof(HnswElementData));
 
 	element->heaptidsLength = 0;
 	HnswAddHeapTid(element, heaptid);
@@ -372,6 +381,17 @@ HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel,
 	HnswPtrStore(base, element->value, (Pointer) NULL);
 
 	return element;
+}
+
+/*
+ * Allocate an element
+ */
+HnswElement
+HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel, HnswAllocator * allocator)
+{
+	return HnswInitElementWithLevel(base, heaptid, m,
+									HnswComputeElementLevel(ml, maxLevel),
+									allocator);
 }
 
 /*

@@ -28,6 +28,19 @@ static const struct config_enum_entry hnsw_iterative_scan_options[] = {
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry hydex_build_mode_options[] = {
+	{"column", HYDEX_BUILD_COLUMN, false},
+	{"shared_whole", HYDEX_BUILD_SHARED_WHOLE, false},
+	{"shared_selective", HYDEX_BUILD_SHARED_SELECTIVE, false},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry hydex_memory_budget_mode_options[] = {
+	{"fixed", HYDEX_BUDGET_FIXED, false},
+	{"shared", HYDEX_BUDGET_SHARED, false},
+	{NULL, 0, false}
+};
+
 int			hnsw_ef_search;
 int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
@@ -35,6 +48,8 @@ double		hnsw_scan_mem_multiplier;
 int			hnsw_lock_tranche_id;
 bool		hydex_vacuum_use_head_page;
 bool		hydex_lex_reuse_fetch;
+int			hydex_build_mode;
+int			hydex_memory_budget_mode;
 static relopt_kind hydex_relopt_kind;
 
 /*
@@ -117,6 +132,22 @@ HydexInit(void)
 							 "Reuse heap fetch context and tuple slot across a multi-column lexicographic scan",
 							 NULL, &hydex_lex_reuse_fetch,
 							 true, PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomEnumVariable("hydex.build_mode",
+							 "Sets the multi-column HNSW index build strategy",
+							 "Valid values are column, shared_whole, and shared_selective.",
+							 &hydex_build_mode,
+							 HYDEX_BUILD_SHARED_SELECTIVE,
+							 hydex_build_mode_options,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomEnumVariable("hydex.memory_budget_mode",
+							 "Sets the multi-column HNSW memory budget sharing mode",
+							 "Valid values are fixed and shared.",
+							 &hydex_memory_budget_mode,
+							 HYDEX_BUDGET_SHARED,
+							 hydex_memory_budget_mode_options,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hydex");
 }

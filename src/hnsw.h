@@ -8,6 +8,7 @@
 #include "lib/pairingheap.h"
 #include "nodes/execnodes.h"
 #include "port.h"				/* for random() */
+#include "port/atomics.h"
 #include "utils/relptr.h"
 #include "utils/sampling.h"
 #include "pgvector_compat.h"
@@ -121,6 +122,8 @@ extern double hnsw_scan_mem_multiplier;
 extern int	hnsw_lock_tranche_id;
 extern bool hydex_vacuum_use_head_page;
 extern bool hydex_lex_reuse_fetch;
+extern int	hydex_build_mode;
+extern int	hydex_memory_budget_mode;
 
 typedef enum HnswIterativeScanMode
 {
@@ -128,6 +131,19 @@ typedef enum HnswIterativeScanMode
 	HNSW_ITERATIVE_SCAN_RELAXED,
 	HNSW_ITERATIVE_SCAN_STRICT
 }			HnswIterativeScanMode;
+
+typedef enum HydexBuildMode
+{
+	HYDEX_BUILD_COLUMN,
+	HYDEX_BUILD_SHARED_WHOLE,
+	HYDEX_BUILD_SHARED_SELECTIVE
+}			HydexBuildMode;
+
+typedef enum HydexBudgetMode
+{
+	HYDEX_BUDGET_FIXED,
+	HYDEX_BUDGET_SHARED
+}			HydexBudgetMode;
 
 typedef struct HnswElementData HnswElementData;
 typedef struct HnswNeighborArray HnswNeighborArray;
@@ -218,6 +234,21 @@ typedef struct HnswGraph
 	Size		memoryUsed;
 	Size		memoryTotal;
 
+	/* Slab pool state (parallel collaborative build) */
+	int32		slabHead;
+	Size		curSlabOff;
+	int32		slabCount;
+	int32		maxSlabs;
+
+	/* Serial chunk estimation state */
+	Size		chunkUsedEst;
+
+	/* Build observability metrics */
+	Size		peakMemory;
+	int64		flushAtRow;
+	int64		flushAtTuples;
+	int64		diskInserts;
+
 	/* Flushed state */
 	LWLock		flushLock;
 	bool		flushed;
@@ -256,6 +287,55 @@ typedef struct HnswLeader
 	Snapshot	snapshot;
 	char	   *hnswarea;
 }			HnswLeader;
+
+typedef struct HnswSharedMulti
+{
+	/* Immutable state */
+	Oid			heaprelid;
+	Oid			indexrelid;
+	bool		isconcurrent;
+	int			nkeys;
+	int			buildMode;
+	int			budgetMode;
+
+	/* Unified budget & slab pool configuration */
+	Size		budgetTotal;
+	Size		auxMemory;
+	Size		slabSize;
+	int32		numSlabs;
+
+	/* Worker progress */
+	ConditionVariable workersdonecv;
+	slock_t		mutex;
+	int			nparticipantsdone;
+	double		reltuples;
+
+	/* Unified budget & slab pool lock and ledger */
+	LWLock		budgetLock;
+	int32		freeSlabHead;
+	Size		peakTotalMemory;
+	pg_atomic_uint64 rowsScanned;
+
+	/* Per-column graph states */
+	HnswGraph	graphs[2];
+}			HnswSharedMulti;
+
+#define SlabNextFromHnswSharedMulti(shared) \
+	((int32 *) ((char *) (shared) + BUFFERALIGN(sizeof(HnswSharedMulti))))
+
+#define ParallelTableScanFromHnswSharedMulti(shared) \
+	((ParallelTableScanDesc) ((char *) (shared) + \
+		BUFFERALIGN(sizeof(HnswSharedMulti)) + \
+		BUFFERALIGN(sizeof(int32) * (Size) (shared)->numSlabs)))
+
+typedef struct HnswLeaderMulti
+{
+	ParallelContext *pcxt;
+	int			nparticipants;
+	HnswSharedMulti *hnswshared;
+	Snapshot	snapshot;
+	char	   *hnswarea;
+}			HnswLeaderMulti;
 
 typedef struct HnswAllocator
 {
@@ -318,20 +398,41 @@ typedef struct HnswBuildState
 	/* Parallel builds */
 	HnswLeader *hnswleader;
 	HnswShared *hnswshared;
+	HnswSharedMulti *hnswsharedmulti;
 	char	   *hnswarea;
 }			HnswBuildState;
 
 typedef struct HnswBuildStateMulti
 {
 	/* 共享信息 */
-	Relation heap;
-	Relation index;
-	IndexInfo *indexInfo;
-	ForkNumber forkNum;
+	Relation	heap;
+	Relation	index;
+	IndexInfo  *indexInfo;
+	ForkNumber	forkNum;
 
 	/* 多列 */
-	int nkeys;
-	HnswBuildState *cols;  /* [nkeys] */
+	int			nkeys;
+	HnswBuildState *cols;	/* [nkeys] */
+
+	/* 协同构建模式、统一预算与观测统计 */
+	int			buildMode;
+	int			budgetMode;
+	Size		budgetTotal;
+	Size		auxMemory;
+	Size		slabSize;
+	Size		peakTotalMemory;
+	int64		rowsScanned;
+	int			heapScans;
+	int			workersLaunched;
+
+	/* 共享扫描回调临时上下文与图上下文父节点 */
+	MemoryContext graphParentCtx;
+	MemoryContext callbackTmpCtx;
+
+	/* 并行协同构建状态 */
+	HnswLeaderMulti *hnswleader;
+	HnswSharedMulti *hnswshared;
+	char	   *hnswarea;
 } HnswBuildStateMulti;
 
 typedef struct HnswMetaPageData
@@ -525,6 +626,8 @@ BlockNumber HnswGetHeadBlockColumn(Relation index, int col);
 void		HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint);
 void		HnswGetMetaPageInfoMulti(Relation index, int col, int *m, HnswElement *entryPoint);
 void	   *HnswAlloc(HnswAllocator * allocator, Size size);
+int			HnswComputeElementLevel(double ml, int maxLevel);
+HnswElement HnswInitElementWithLevel(char *base, ItemPointer heaptid, int m, int level, HnswAllocator * alloc);
 HnswElement HnswInitElement(char *base, ItemPointer tid, int m, double ml, int maxLevel, HnswAllocator * alloc);
 HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno);
 void		HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing);
