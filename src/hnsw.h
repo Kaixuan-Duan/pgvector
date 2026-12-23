@@ -311,15 +311,28 @@ typedef struct HnswSharedMulti
 	int			nparticipantsdone;
 	double		reltuples;
 
-	/* Unified budget & slab pool lock and ledger */
-	LWLock		budgetLock;
-	int32		freeSlabHead;
-	Size		peakTotalMemory;
+	/* Separate hot atomic row counter onto its own cache line */
+	char		pad_rows[PG_CACHE_LINE_SIZE];
 	pg_atomic_uint64 rowsScanned;
 
-	/* Per-column graph states */
-	HnswGraph	graphs[2];
+	/* Unified budget & opposite-end slab pool lock and ledger */
+	char		pad_budget[PG_CACHE_LINE_SIZE];
+	LWLock		budgetLock;
+	int32		lowSlabCursor;
+	int32		highSlabCursor;
+	int32		freeSlabHead;
+	int32		freeSlabCount;
+	Size		peakTotalMemory;
+
+	/* Per-column graph states padded to avoid cross-graph false sharing */
+	char		pad_graph0[PG_CACHE_LINE_SIZE];
+	HnswGraph	graphs[1];
+	char		pad_graph1[PG_CACHE_LINE_SIZE];
+	HnswGraph	graph1;
 }			HnswSharedMulti;
+
+#define HnswSharedMultiGetGraph(shared, col) \
+	((col) == 0 ? &(shared)->graphs[0] : &(shared)->graph1)
 
 #define SlabNextFromHnswSharedMulti(shared) \
 	((int32 *) ((char *) (shared) + BUFFERALIGN(sizeof(HnswSharedMulti))))
@@ -397,11 +410,21 @@ typedef struct HnswBuildState
 	HnswAllocator allocator;
 
 	/* Parallel builds */
+	int			col;
 	HnswLeader *hnswleader;
 	HnswShared *hnswshared;
 	HnswSharedMulti *hnswsharedmulti;
 	char	   *hnswarea;
 }			HnswBuildState;
+
+#define HYDEX_SCAN_BATCH_SIZE 128
+
+typedef struct HydexBatchRow
+{
+	ItemPointerData tid;
+	Datum		vals[2];
+	bool		valid[2];
+} HydexBatchRow;
 
 typedef struct HnswBuildStateMulti
 {
@@ -426,9 +449,12 @@ typedef struct HnswBuildStateMulti
 	int			heapScans;
 	int			workersLaunched;
 
-	/* 共享扫描回调临时上下文与图上下文父节点 */
+	/* 共享扫描回调临时上下文、微批缓冲与图上下文父节点 */
 	MemoryContext graphParentCtx;
 	MemoryContext callbackTmpCtx;
+	MemoryContext batchCtx;
+	HydexBatchRow *batchRows;
+	int			batchCount;
 
 	/* 并行协同构建状态 */
 	HnswLeaderMulti *hnswleader;
